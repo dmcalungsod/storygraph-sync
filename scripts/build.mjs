@@ -389,6 +389,9 @@ function needsSpace(prev, next) {
   return false;
 }
 
+const NON_STRIPPABLE_BEFORE_SEMI = new Set([')', ';', '{']);
+const CONTROL_BEFORE_SEMI = new Set(['if', 'else', 'while', 'for', 'do']);
+
 function emitTokens(tokens) {
   const out = [];
   let prevSig = null;
@@ -407,6 +410,25 @@ function emitTokens(tokens) {
         prevSig = { type: 'nl', text: '\n' };
       }
       continue;
+    }
+    if (tok.type === 'op' && tok.text === ';') {
+      let nextSig = null;
+      for (let j = i + 1; j < tokens.length; j++) {
+        if (tokens[j].type !== 'nl') {
+          nextSig = tokens[j];
+          break;
+        }
+      }
+      if (
+        nextSig &&
+        nextSig.type === 'op' &&
+        nextSig.text === '}' &&
+        prevSig &&
+        !(prevSig.type === 'op' && NON_STRIPPABLE_BEFORE_SEMI.has(prevSig.text)) &&
+        !(prevSig.type === 'id' && CONTROL_BEFORE_SEMI.has(prevSig.text))
+      ) {
+        continue;
+      }
     }
     if (prevSig && prevSig.type !== 'nl' && needsSpace(prevSig, tok)) {
       out.push(' ');

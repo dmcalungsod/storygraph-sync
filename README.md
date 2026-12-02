@@ -7,8 +7,8 @@ A CrossPoint / CrossInk SD-card plugin that syncs reading progress, per-session 
 
 ## Features
 
-- **Per-session reading diary (`reading-history.json` v2):** Preserves each individual `reader.session` sitting (duration, local time-of-day range, start/end progress, midnight-spanning dates) with a persistent synchronization ledger (`sessionId → journalEntryId → syncStatus`) and single-candidate interrupted-sync reconciliation. Firmware builds that only emit `reader.exit` gracefully record `progress_checkpoint` entries.
-- **Progress, status & dates:** Updates StoryGraph progress (pages or percentage), marks finished books as **Read** (including books moved into `/Read/`), and syncs start/finish dates while preserving earlier start dates already on StoryGraph.
+- **Per-session reading diary (`reading-history.json` v2):** Preserves each individual `reader.session` sitting (duration, local time-of-day range, start/end progress, midnight-spanning dates) with a persistent synchronization ledger (`sessionId → journalEntryId → syncStatus`), single-candidate interrupted-sync reconciliation, 1-click reversible **Skip** / **Restore** for accidental sittings, and **Journal Quotes** parsed on-demand from `/My Clippings.txt`. Firmware builds that only emit `reader.exit` gracefully record `progress_checkpoint` entries.
+- **Progress, status & dates:** Updates StoryGraph progress (pages or percentage), marks finished books as **Read**, **Paused**, **DNF**, **Resume**, or **Start Reread** (with `/Read/`, `/Paused/`, and `/DNF/` SD folder hints), syncs start/finish dates while preserving earlier start dates already on StoryGraph, lets you **Change Edition** in-place without unlinking or losing reading history, and lets you **Pull** shelf status, progress, and dates back from StoryGraph.
 - **Clean Journals & resilient fetching:** Repairs stray `100%` / `0%` StoryGraph journal entries while strictly preserving ledger-bound and note-bearing sessions; automatically retries transient `/api/fetch` errors with backoff (never reading stale SD cache on failure) and skips already-verified clean **Read** books via a local activity watermark.
 - **Browse SD Library & Session History Import:** Link older or already-finished books directly from your SD card, or import historical sessions from CrossPoint Sync exports, `reading-history.json`, or `events.jsonl`.
 - **Privacy-first storage:** StoryGraph session cookies stay strictly in browser `localStorage` and are never written to the microSD card.
@@ -76,10 +76,11 @@ Because The StoryGraph does not offer a public API, the plugin signs requests us
 2. **Add older or already-finished books:** Expand **Browse SD Library**, navigate to a folder, and click **Add & Link**. Once linked, click **Mark Read** for finished books or leave them pre-linked for future sessions.
 3. **Sync progress & reading journal:**
    - Click **Sync Now** on one book or **Sync All** in the header to push all pending reading sessions, progress updates, **Read** completions, and start/finish dates. Multi-book batches (**Sync All**, **Sync Dates**, and **Clean Journals**) include a **Cancel** button on the progress dialog that stops cleanly after the current book finishes without leaving partial posts behind.
-   - Each sitting is recorded individually in StoryGraph's **Reading Journal** (e.g. `20:10–20:55 · 45m read on CrossPoint`).
+   - Each sitting is recorded individually in StoryGraph's **Reading Journal** (e.g. `20:10–20:55 · 45m read on CrossPoint`), and accidental sittings can be hidden with **Skip** (or brought back with **Restore**) inside **Reading history** before syncing. Click **Quotes** inside **Reading history** (or **Load Clippings** under **Tools & Preferences**) to load `/My Clippings.txt`, **Attach** highlights onto pending sessions, or **Post** a quote directly to StoryGraph.
+   - Click **Change Edition** on any linked book to switch StoryGraph editions in-place without unlinking or losing `reading-history.json` sessions, use **Pause**, **DNF**, **Resume**, or **Start Reread** directly on book cards (moving books into `/Paused/` or `/DNF/` highlights the matching button and skips confirmation), or click **Pull** (or **Pull Status** under **Tools & Preferences**) to pull shelf status, progress, and dates from StoryGraph back into the plugin (**Paused** and **DNF** books are automatically skipped during **Sync All**).
    - Use **Sync Dates** anytime to align start/finish dates for previously synced books.
    - Use **Clean Journals** (under **Tools & Preferences**, or **Clean Journal** inside any book's **Reading history** alongside **Open Journal ↗**) anytime to clean stray `0%` or un-ledgered duplicate `100%` journal artifacts while preserving all genuine reading sessions.
-   - Use **Compact Outbox** (under **Tools & Preferences**, or keep **Auto-compact after Sync All** enabled) to keep `events.jsonl` well under firmware's 4 KB outbox cap.
+   - Use **Compact Outbox** (under **Tools & Preferences**, the one-click **Compact Now** alert banner that appears when `events.jsonl` reaches 3 KB, or **Auto-compact after Sync All**) to keep `events.jsonl` well under firmware's 4 KB outbox cap.
    - Use **Import Session History** (under **Tools & Preferences**) anytime to import historical sessions from CrossPoint Sync exports, `reading-history.json`, or `events.jsonl`.
 4. **Badges to watch for:**
    - **Journal unsynced:** Progress matches StoryGraph, but some reading sessions are not in the Reading Journal yet. These books appear under **Needs Sync** and are included in **Sync All**.
@@ -111,11 +112,12 @@ python backfill_sd.py --write-sd
 
 ```text
 storygraph-sync/
-├── .github/workflows/release.yml        # Automated ZIP + SHA256SUMS.txt GitHub Release workflow
+├── .github/workflows/release.yml        # Automated ZIP + .sha256 GitHub Release workflow (notes from CHANGELOG.md)
 ├── src/
 │   └── plugin.js                        # Readable source for the browser plugin UI
 ├── scripts/
-│   └── build.mjs                        # Zero-dep builder -> storygraph-sync.crosspoint-plugin/plugin.js (<256 KB)
+│   ├── build.mjs                        # Zero-dep builder -> storygraph-sync.crosspoint-plugin/plugin.js (<256 KB)
+│   └── extract-release-notes.mjs        # Extracts matching version notes from CHANGELOG.md for GitHub Releases
 ├── storygraph-sync.crosspoint-plugin/   # Installable Plugin Hub payload
 │   ├── manifest.json
 │   ├── device.json

@@ -1,4 +1,4 @@
-// StoryGraph Sync — CrossPoint / CrossInk Browser Plugin (v1.0.2)
+// StoryGraph Sync — CrossPoint / CrossInk Browser Plugin (v1.0.3)
 // Subscribes to reader.exit / reader.session via device.json -> events.jsonl,
 // fetches StoryGraph HTML via api.fetchToSd(), and submits form updates via api.relay().
 (function () {
@@ -21,6 +21,7 @@
   const OUTBOX_WARN_BYTES = 3072;
   const FETCH_RETRY_DELAYS_MS = [900, 1800];
   const CLEAN_JOURNALS_PACING_MS = 600;
+  const enc = encodeURIComponent;
 
   function computePercentFromBp(bpVal, scaleVal) {
     const bp = toFiniteNumber(bpVal);
@@ -584,6 +585,8 @@
         row.mapping &&
         row.mapping.bookId &&
         row.mapping.status !== 'read' &&
+        row.mapping.status !== 'paused' &&
+        row.mapping.status !== 'did-not-finish' &&
         row.devicePercent !== null &&
         row.devicePercent !== undefined &&
         row.devicePercent > 0 &&
@@ -1040,21 +1043,31 @@
     return startClock || endClock;
   }
 
+  function formatQuoteLine(q) {
+    const s = String(q || '').trim();
+    if (!s) return '';
+    return /^[“"]/.test(s) ? `> ${s}` : `> "${s}"`;
+  }
+
   function formatSessionJournalNote(session, includeDurationNotes, deviceLabel) {
-    if (!includeDurationNotes || !session) return '';
-    const label = String(deviceLabel || '').trim() || DEFAULT_DEVICE_LABEL;
-    const durStr = formatDurationLabel(session.durationSeconds);
-    const rangeStr = formatSessionTimeRangeLabel(session);
-    if (rangeStr && durStr) {
-      return `${rangeStr} · ${durStr} read on ${label}`;
+    if (!session) return '';
+    let header = '';
+    if (includeDurationNotes) {
+      const label = String(deviceLabel || '').trim() || DEFAULT_DEVICE_LABEL;
+      const durStr = formatDurationLabel(session.durationSeconds);
+      const rangeStr = formatSessionTimeRangeLabel(session);
+      if (rangeStr && durStr) {
+        header = `${rangeStr} · ${durStr} read on ${label}`;
+      } else if (durStr) {
+        header = `${durStr} read on ${label}`;
+      } else if (rangeStr) {
+        header = `${rangeStr} · read on ${label}`;
+      }
     }
-    if (durStr) {
-      return `${durStr} read on ${label}`;
-    }
-    if (rangeStr) {
-      return `${rangeStr} · read on ${label}`;
-    }
-    return '';
+    const quotes = Array.isArray(session.quotes)
+      ? session.quotes.map(formatQuoteLine).filter(Boolean).join('\n\n')
+      : '';
+    return [header, quotes].filter(Boolean).join('\n\n');
   }
 
   function compareSessionRecords(a, b) {
@@ -1108,7 +1121,7 @@
     }
     const synced = Boolean(raw.syncedToJournal || raw.syncStatus === 'synced');
     const syncStatus =
-      raw.syncStatus === 'in_flight' || raw.syncStatus === 'needs_reconciliation'
+      raw.syncStatus === 'in_flight' || raw.syncStatus === 'needs_reconciliation' || raw.syncStatus === 'skipped'
         ? raw.syncStatus
         : synced
           ? 'synced'
@@ -1134,6 +1147,7 @@
       syncStatus,
       journalEntryId: raw.journalEntryId ? String(raw.journalEntryId) : null,
       syncedToJournal: syncStatus === 'synced',
+      quotes: Array.isArray(raw.quotes) ? raw.quotes.map((q) => String(q || '').trim()).filter(Boolean) : [],
       prePostRemoteIds: Array.isArray(raw.prePostRemoteIds) ? raw.prePostRemoteIds.map(String) : null,
       candidateJournalEntryIds: Array.isArray(raw.candidateJournalEntryIds)
         ? raw.candidateJournalEntryIds.map(String)
@@ -1148,6 +1162,7 @@
     const days = {};
     for (const s of sessions) {
       if (!s || !s.date) continue;
+      if (s.syncStatus === 'skipped') continue;
       if (
         s.recordType !== 'reading_session' &&
         (s.endPercent === null || s.endPercent === undefined || s.endPercent <= 0) &&
@@ -1402,6 +1417,7 @@
         (s) =>
           s &&
           (s.recordType === 'reading_session' ||
+            s.syncStatus === 'skipped' ||
             (s.endPercent !== null && s.endPercent !== undefined && s.endPercent > 0) ||
             (s.durationSeconds || 0) > 0 ||
             s.syncedToJournal)
@@ -2003,6 +2019,7 @@
         }
         return (
           s.recordType === 'reading_session' ||
+          s.syncStatus === 'skipped' ||
           (s.endPercent !== null && s.endPercent > 0) ||
           (s.durationSeconds || 0) > 0 ||
           s.syncedToJournal
@@ -2013,6 +2030,10 @@
     let sessionNum = 0;
     let runningPrevPct = null;
     for (const s of sorted) {
+      if (s.syncStatus === 'skipped') {
+        s.sessionNumber = null;
+        continue;
+      }
       if (s.recordType === 'reading_session') {
         sessionNum += 1;
         s.sessionNumber = sessionNum;
@@ -2033,7 +2054,7 @@
     const sessions = getBookHistorySessions(historyData, row);
     const mergedByDate = new Map();
     for (const s of sessions) {
-      if (!s || !s.date) continue;
+      if (!s || !s.date || s.syncStatus === 'skipped') continue;
       const iso = s.date;
       if (!mergedByDate.has(iso)) {
         mergedByDate.set(iso, {
@@ -2159,6 +2180,7 @@
         !s.syncedToJournal &&
         s.syncStatus !== 'synced' &&
         s.syncStatus !== 'needs_reconciliation' &&
+        s.syncStatus !== 'skipped' &&
         (s.recordType === 'reading_session' || (s.endPercent !== null && s.endPercent > 0))
     );
   }
@@ -2220,7 +2242,7 @@
       if (!matchesPath && !matchesFile) continue;
       if (Array.isArray(rec.sessions)) {
         for (const s of rec.sessions) {
-          if (s && s.date === dateOrSessionId && !s.syncedToJournal) {
+          if (s && s.date === dateOrSessionId && !s.syncedToJournal && s.syncStatus !== 'skipped') {
             s.syncedToJournal = true;
             s.syncStatus = 'synced';
             changed = true;
@@ -2265,8 +2287,122 @@
     });
   }
 
+  function getSdFolderStatusHint(sdPath) {
+    const p = String(sdPath || '');
+    if (/^\/read\//i.test(p)) return 'read';
+    if (/^\/paused\//i.test(p)) return 'paused';
+    if (/^\/(dnf|did[-_\s]?not[-_\s]?finish)\//i.test(p)) return 'did-not-finish';
+    return null;
+  }
+
   function isReadFolderPath(sdPath) {
-    return /^\/read\//i.test(String(sdPath || ''));
+    return getSdFolderStatusHint(sdPath) === 'read';
+  }
+
+  function parseMyClippings(text) {
+    const cleaned = String(text == null ? '' : text).replace(/^\uFEFF/, '');
+    if (!cleaned.trim()) return [];
+    const blocks = cleaned.split(/^\s*={5,}\s*$/m);
+    const out = [];
+    const seenKeys = new Set();
+
+    for (const rawBlock of blocks) {
+      const lines = rawBlock.split(/\r?\n/);
+      while (lines.length > 0 && !lines[0].trim()) lines.shift();
+      while (lines.length > 0 && !lines[lines.length - 1].trim()) lines.pop();
+      if (lines.length < 3) continue;
+
+      const headerLine = lines[0].trim();
+      const metaLine = lines[1].trim();
+      if (!headerLine || !metaLine.startsWith('-')) continue;
+
+      const bodyText = lines.slice(2).join('\n').trim();
+      if (!bodyText) continue;
+
+      const type = /\bbookmark\b/i.test(metaLine)
+        ? 'bookmark'
+        : /\bnote\b/i.test(metaLine)
+          ? 'note'
+          : 'highlight';
+      if (type === 'bookmark') continue;
+
+      let title = headerLine;
+      let author = '';
+      const headerMatch = headerLine.match(/^(.*?)\s*\(([^()]+)\)\s*$/);
+      if (headerMatch && headerMatch[1].trim()) {
+        title = headerMatch[1].trim();
+        author = headerMatch[2].trim();
+      }
+      const normTitle = normalizeText(title);
+      if (!normTitle) continue;
+
+      const pageMatch = metaLine.match(/\bPage\s+(\d+)/i);
+      const page = pageMatch ? Number(pageMatch[1]) : null;
+      const date = parseStoryGraphDisplayDate(metaLine);
+      let chapter = '';
+      for (const seg of metaLine.replace(/^-\s*/, '').split('|')) {
+        const s = seg.trim();
+        if (!s || /^(Your\s+(Highlight|Note|Bookmark)|Page\s+|Location\s+|Loc\.\s+|Added\s+on\b)/i.test(s)) {
+          continue;
+        }
+        chapter = s;
+        break;
+      }
+
+      const normBody = normalizeText(bodyText);
+      const dedupeKey = `${normTitle}|${normBody}`;
+      if (seenKeys.has(dedupeKey)) continue;
+
+      let h = 0x811c9dc5;
+      const sig = `${normTitle}|${date || ''}|${page ?? ''}|${bodyText.slice(0, 120)}`;
+      for (let k = 0; k < sig.length; k++) {
+        h ^= sig.charCodeAt(k);
+        h = Math.imul(h, 0x01000193);
+      }
+      const clipId = 'c-' + (h >>> 0).toString(16).padStart(8, '0');
+      const item = { clipId, title, author, normTitle, type, page, chapter, date, text: bodyText };
+
+      if (out.length > 0) {
+        const prev = out[out.length - 1];
+        if (prev.normTitle === normTitle && prev.date === date && prev.page === page) {
+          if (bodyText.startsWith(prev.text) && bodyText.length > prev.text.length) {
+            out[out.length - 1] = item;
+            seenKeys.add(dedupeKey);
+            continue;
+          }
+          if (prev.text.startsWith(bodyText)) {
+            seenKeys.add(dedupeKey);
+            continue;
+          }
+        }
+      }
+
+      seenKeys.add(dedupeKey);
+      out.push(item);
+    }
+    return out;
+  }
+
+  function matchClippingsForBook(clippings, row) {
+    if (!Array.isArray(clippings) || clippings.length === 0 || !row) return [];
+    const candidates = [];
+    const pushNorm = (raw) => {
+      const nt = normalizeText(raw);
+      if (nt && !candidates.includes(nt)) candidates.push(nt);
+    };
+    pushNorm(row.title);
+    if (row.mapping && row.mapping.title) pushNorm(row.mapping.title);
+    if (row.sdPath) pushNorm(extractFilenameMeta(row.sdPath).title);
+    if (candidates.length === 0) return [];
+
+    return clippings.filter((c) => {
+      if (!c || !c.normTitle) return false;
+      return candidates.some(
+        (t) =>
+          c.normTitle === t ||
+          (Math.min(c.normTitle.length, t.length) >= 4 && (c.normTitle.startsWith(t) || t.startsWith(c.normTitle)))
+      );
+    });
   }
 
   function computePercentFromVars(vars) {
@@ -2290,7 +2426,7 @@
     const sessions = getBookHistorySessions(historyData, row);
     const tokens = sessions.map(
       (s) =>
-        `${s.sessionId || ''}:${s.recordType || ''}:${s.syncStatus || (s.syncedToJournal ? 'synced' : 'pending')}:${s.journalEntryId || ''}:${s.endPercent ?? ''}:${s.durationSeconds || 0}`
+        `${s.sessionId || ''}:${s.recordType || ''}:${s.syncStatus || (s.syncedToJournal ? 'synced' : 'pending')}:${s.journalEntryId || ''}:${s.endPercent ?? ''}:${s.durationSeconds || 0}:${(s.quotes && s.quotes.length) || 0}`
     );
     return `v1|${sessions.length}|${tokens.join(';')}`;
   }
@@ -2335,7 +2471,7 @@
         (s.syncStatus === 'pending' ||
           s.syncStatus === 'in_flight' ||
           s.syncStatus === 'needs_reconciliation' ||
-          (!s.syncedToJournal && s.syncStatus !== 'synced'))
+          (!s.syncedToJournal && s.syncStatus !== 'synced' && s.syncStatus !== 'skipped'))
     );
     if (hasActiveSyncState) return false;
     return mapping.lastJournalCleanedWatermark === computeBookJournalWatermark(historyData, row);
@@ -2904,6 +3040,101 @@
     });
   }
 
+  function formatStatusLabel(status) {
+    switch (status) {
+      case 'currently-reading':
+        return 'Currently Reading';
+      case 'rereading':
+        return 'Rereading';
+      case 'read':
+        return 'Read';
+      case 'paused':
+        return 'Paused';
+      case 'did-not-finish':
+        return 'Did Not Finish';
+      case 'to-read':
+        return 'To Read';
+      default:
+        return 'None';
+    }
+  }
+
+  function applyPulledBookState(mapping, pageInfo, nowIso) {
+    if (!mapping || !pageInfo) {
+      return { changed: false, changes: [], remotePct: null, status: mapping ? mapping.status : 'none' };
+    }
+    let remotePct = null;
+    if (pageInfo.status === 'read') {
+      remotePct = 100;
+    } else if (pageInfo.lastReachedPercent !== null && pageInfo.lastReachedPercent !== undefined) {
+      remotePct = Math.max(0, Math.min(100, Math.round(Number(pageInfo.lastReachedPercent) || 0)));
+    } else if (
+      pageInfo.lastReachedPages !== null &&
+      pageInfo.lastReachedPages !== undefined &&
+      pageInfo.bookNumOfPages > 0
+    ) {
+      remotePct = Math.max(
+        0,
+        Math.min(100, Math.round((Number(pageInfo.lastReachedPages) / Number(pageInfo.bookNumOfPages)) * 100))
+      );
+    }
+
+    let changed = false;
+    const changes = [];
+    if (pageInfo.bookId && pageInfo.bookId !== mapping.bookId) {
+      mapping.bookId = pageInfo.bookId;
+      invalidateBookCleanupCache(mapping);
+      changed = true;
+      changes.push(`edition → ${pageInfo.bookId}`);
+    }
+    if (pageInfo.status && pageInfo.status !== 'none' && pageInfo.status !== mapping.status) {
+      const wasRead = mapping.status === 'read';
+      const nowRead = pageInfo.status === 'read';
+      mapping.status = pageInfo.status;
+      if (wasRead !== nowRead) invalidateBookCleanupCache(mapping);
+      changed = true;
+      changes.push(`status → ${formatStatusLabel(pageInfo.status)}`);
+    }
+    if (remotePct !== null && remotePct !== mapping.lastSyncedPercent) {
+      mapping.lastSyncedPercent = remotePct;
+      changed = true;
+      changes.push(`progress → ${remotePct}%`);
+    }
+    if (pageInfo.bookNumOfPages > 0 && pageInfo.bookNumOfPages !== mapping.pageCount) {
+      mapping.pageCount = pageInfo.bookNumOfPages;
+      changed = true;
+      changes.push(`${pageInfo.bookNumOfPages} pp`);
+    }
+    if (
+      (pageInfo.progressType === 'pages' || pageInfo.progressType === 'percentage') &&
+      pageInfo.progressType !== mapping.trackingMode
+    ) {
+      mapping.trackingMode = pageInfo.progressType;
+      changed = true;
+    }
+    const startedParts = parseIsoDateParts(
+      pageInfo.startedDate && typeof pageInfo.startedDate === 'object' ? pageInfo.startedDate.iso : pageInfo.startedDate
+    );
+    if (startedParts && startedParts.iso !== mapping.lastSyncedStartDate) {
+      mapping.lastSyncedStartDate = startedParts.iso;
+      changed = true;
+      changes.push(`started ${startedParts.iso}`);
+    }
+    const finishedParts = parseIsoDateParts(
+      pageInfo.finishedDate && typeof pageInfo.finishedDate === 'object' ? pageInfo.finishedDate.iso : pageInfo.finishedDate
+    );
+    if (finishedParts && finishedParts.iso !== mapping.lastSyncedFinishDate) {
+      mapping.lastSyncedFinishDate = finishedParts.iso;
+      changed = true;
+      changes.push(`finished ${finishedParts.iso}`);
+    }
+    mapping.lastPulledAt = nowIso || new Date().toISOString();
+    if (remotePct !== null && !mapping.lastSyncedAt) {
+      mapping.lastSyncedAt = mapping.lastPulledAt;
+    }
+    return { changed, changes, remotePct, status: mapping.status };
+  }
+
   function isBookIgnored(map, book) {
     const ignored = map && map.ignored && typeof map.ignored === 'object' ? map.ignored : null;
     if (!ignored || !book) return false;
@@ -3026,7 +3257,10 @@
       getBookDisplayHistoryDays,
       getUnsyncedJournalDays,
       isJournalDayAlreadyOnStoryGraph,
+      getSdFolderStatusHint,
       isReadFolderPath,
+      parseMyClippings,
+      matchClippingsForBook,
       computePercentFromVars,
       reduceEventsJsonl,
       compactEventsJsonl,
@@ -3044,7 +3278,9 @@
       filterAndSortSdEntries,
       isBookIgnored,
       ignoreBookInMap,
-      unignoreBookInMap
+      unignoreBookInMap,
+      formatStatusLabel,
+      applyPulledBookState
     };
   }
 
@@ -3102,7 +3338,15 @@
     let bookSort = 'smart';
     const sectionOpenState = { unlinked: true, reading: true, read: null };
     const historyOpenByKey = Object.create(null);
+    let clippingsCache = null;
+    let clippingsError = '';
+    let activeQuotesKey = null;
+    const quoteTargetSidByKey = Object.create(null);
     let prefsSaveTimer = null;
+    const $ = (sel) => container.querySelector(sel);
+    const errMsg = (err) => String(err && err.message ? err.message : err);
+    const sgBtn = (cls, attrs, label) =>
+      `<button type="button" class="sg-btn${cls ? ' ' + cls : ''}" ${attrs}>${label}</button>`;
 
     function applyPrefsFromMap() {
       const p = mapData && typeof mapData.prefs === 'object' ? mapData.prefs : null;
@@ -3183,7 +3427,7 @@
       lsSet(LS_COOKIE_KEY, raw);
     }
 
-    function escapeHtml(value) {
+    function esc(value) {
       return String(value == null ? '' : value).replace(/[&<>"]/g, (ch) => ({
         '&': '&amp;',
         '<': '&lt;',
@@ -3200,7 +3444,7 @@
     }
 
     function setBanner(text, kind) {
-      const el = container.querySelector('#sg-banner');
+      const el = $('#sg-banner');
       if (el) {
         el.textContent = text;
         el.className = 'sg-banner ' + (kind === 'err' ? 'sg-err' : kind === 'ok' ? 'sg-ok' : 'sg-muted');
@@ -3256,7 +3500,7 @@
         const ceil = Math.min(99, syncProgState.real + Math.min(6, (100 - syncProgState.real) / 4));
         if (syncProgState.display >= ceil - 0.2) return;
         syncProgState.display += (ceil - syncProgState.display) * 0.15;
-        applySyncFillWidth(container.querySelector('#sg-sync-fill'), Math.round(syncProgState.display * 10) / 10, false);
+        applySyncFillWidth($('#sg-sync-fill'), Math.round(syncProgState.display * 10) / 10, false);
         scheduleSyncCreep();
       }, 700);
       if (t && typeof t.unref === 'function') t.unref();
@@ -3266,9 +3510,9 @@
     function beginBatchCancelScope() {
       syncProgState.cancellable = true;
       syncProgState.cancelRequested = false;
-      const box = container.querySelector('#sg-sync-progress');
+      const box = $('#sg-sync-progress');
       if (box) box.classList.add('cancellable');
-      const btn = container.querySelector('#sg-sync-cancel');
+      const btn = $('#sg-sync-cancel');
       if (btn) {
         btn.disabled = false;
         btn.textContent = 'Cancel';
@@ -3278,9 +3522,9 @@
     function endBatchCancelScope() {
       syncProgState.cancellable = false;
       syncProgState.cancelRequested = false;
-      const box = container.querySelector('#sg-sync-progress');
+      const box = $('#sg-sync-progress');
       if (box) box.classList.remove('cancellable');
-      const btn = container.querySelector('#sg-sync-cancel');
+      const btn = $('#sg-sync-cancel');
       if (btn) {
         btn.disabled = false;
         btn.textContent = 'Cancel';
@@ -3290,14 +3534,14 @@
     function requestBatchCancel() {
       if (!syncProgState.cancellable || syncProgState.cancelRequested) return;
       syncProgState.cancelRequested = true;
-      const btn = container.querySelector('#sg-sync-cancel');
+      const btn = $('#sg-sync-cancel');
       if (btn) {
         btn.disabled = true;
         btn.textContent = 'Cancelling…';
       }
-      const opEl = container.querySelector('#sg-sync-op');
+      const opEl = $('#sg-sync-op');
       if (opEl) opEl.textContent = 'Cancelling…';
-      const label = container.querySelector('#sg-sync-text');
+      const label = $('#sg-sync-text');
       if (label && label.textContent && !label.textContent.includes('stopping after current book')) {
         label.textContent += ' — stopping after current book...';
       }
@@ -3310,19 +3554,24 @@
       const lower = String(text || '').trim().toLowerCase();
       if (/^(checking|connecting)/.test(lower)) return 'Connecting';
       if (/^searching/.test(lower)) return 'Searching';
+      if (/^switching/.test(lower)) return 'Switching edition';
       if (/^linking/.test(lower)) return 'Linking';
+      if (/^pulling/.test(lower)) return 'Pulling';
+      if (/^compacting/.test(lower)) return 'Compacting';
       if (/^(cleaning|scanning)/.test(lower)) return 'Cleaning';
+      if (/^(pausing|marking dnf|starting reread|resuming)/.test(lower)) return 'Updating';
+      if (/^posting quote/.test(lower)) return 'Posting';
       if (/^(marking|posting|updating|saving)/.test(lower)) return 'Uploading';
       return 'Syncing';
     }
 
     function setSyncProgress(percent, text, state, opLabel) {
       stopSyncAutoHide();
-      const box = container.querySelector('#sg-sync-progress');
-      const fill = container.querySelector('#sg-sync-fill');
-      const label = container.querySelector('#sg-sync-text');
-      const pctEl = container.querySelector('#sg-sync-pct');
-      const opEl = container.querySelector('#sg-sync-op');
+      const box = $('#sg-sync-progress');
+      const fill = $('#sg-sync-fill');
+      const label = $('#sg-sync-text');
+      const pctEl = $('#sg-sync-pct');
+      const opEl = $('#sg-sync-op');
       const pct = Math.max(0, Math.min(100, Math.round(Number(percent) || 0)));
       const isErr = state === 'err';
       const isCancelled = state === 'cancelled';
@@ -3365,11 +3614,15 @@
       else scheduleSyncCreep();
     }
 
+    function failSyncProgress(err, minPct = 15, opLabel = 'Failed') {
+      setSyncProgress(Math.max(minPct, syncProgState.real || minPct), errMsg(err), 'err', opLabel);
+    }
+
     function hideSyncProgress() {
       stopSyncCreep();
       stopSyncAutoHide();
       syncProgState.finished = true;
-      const box = container.querySelector('#sg-sync-progress');
+      const box = $('#sg-sync-progress');
       if (box) {
         box.classList.remove('show', 'active', 'done', 'err', 'cancelled');
         if (typeof box.setAttribute === 'function') {
@@ -3381,7 +3634,7 @@
 
     function setBusy(isBusy) {
       busyLock = isBusy;
-      const wrap = container.querySelector('.sg-wrap');
+      const wrap = $('.sg-wrap');
       if (wrap) wrap.classList.toggle('sg-busy', isBusy);
       for (const btn of container.querySelectorAll('button')) {
         if (btn.id === 'sg-sync-cancel') continue;
@@ -3407,7 +3660,7 @@
       try {
         return await fn();
       } catch (err) {
-        setBanner(String(err && err.message ? err.message : err), 'err');
+        setBanner(errMsg(err), 'err');
         return null;
       } finally {
         setBusy(false);
@@ -3498,7 +3751,7 @@
             if (delayMs > 0) await sleepMs(delayMs);
             continue;
           }
-          const msg = String(err && err.message ? err.message : err);
+          const msg = errMsg(err);
           if (attempts > 1 && !msg.includes('attempt')) {
             const wrapped = new Error(`${msg} (after ${attempts} attempts)`);
             if (err && err.status) wrapped.status = err.status;
@@ -3599,7 +3852,7 @@
         });
         try {
           await postStoryGraphForm(
-            `${BASE_URL}/read_instances/${encodeURIComponent(info.readInstanceId)}`,
+            `${BASE_URL}/read_instances/${enc(info.readInstanceId)}`,
             body,
             activeBookUrl,
             info.csrf,
@@ -3709,7 +3962,7 @@
       if (!csrf) {
         throw new Error('Could not find fresh CSRF token on journal page.');
       }
-      const returnTo = `/journal?book_id=${encodeURIComponent(bookId)}`;
+      const returnTo = `/journal?book_id=${enc(bookId)}`;
       let updated = 0;
       let deleted = 0;
 
@@ -3724,7 +3977,7 @@
           note: u.note,
           returnTo
         });
-        const entryUrl = `${BASE_URL}/journal_entries/${encodeURIComponent(u.entryId)}`;
+        const entryUrl = `${BASE_URL}/journal_entries/${enc(u.entryId)}`;
         try {
           await postStoryGraphForm(entryUrl, body, journalUrl, csrf, {
             accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8'
@@ -3742,7 +3995,7 @@
       for (const d of plan.deletes) {
         await sleepMs(150);
         const body = buildJournalEntryDeleteBody(csrf);
-        const entryUrl = `${BASE_URL}/journal_entries/${encodeURIComponent(d.entryId)}`;
+        const entryUrl = `${BASE_URL}/journal_entries/${enc(d.entryId)}`;
         try {
           await postStoryGraphForm(entryUrl, body, journalUrl, csrf, {
             accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8'
@@ -3767,7 +4020,7 @@
     async function cleanBookJournalCore(row) {
       const mapping = row && row.mapping;
       if (!mapping || !mapping.bookId) return { updated: 0, deleted: 0 };
-      const journalUrl = `${BASE_URL}/journal?book_id=${encodeURIComponent(mapping.bookId)}`;
+      const journalUrl = `${BASE_URL}/journal?book_id=${enc(mapping.bookId)}`;
       const journalHtml = await fetchStoryGraphHtml(journalUrl);
       const journalParsed = parseStoryGraphJournalPage(journalHtml);
       const claimedEntryIds = collectClaimedJournalEntryIds(historyData);
@@ -3787,7 +4040,7 @@
       if (unsynced.length === 0) {
         return { posted: 0, skipped: 0, flaggedReconciliation: 0, lastPostedPercent: null, pageInfo };
       }
-      const journalUrl = `${BASE_URL}/journal?book_id=${encodeURIComponent(pageInfo.bookId)}`;
+      const journalUrl = `${BASE_URL}/journal?book_id=${enc(pageInfo.bookId)}`;
       const journalHtml = await fetchStoryGraphHtml(journalUrl);
       let journalParsed = parseStoryGraphJournalPage(journalHtml);
       const claimedEntryIds = collectClaimedJournalEntryIds(historyData);
@@ -4084,11 +4337,11 @@
       await runExclusive(`Syncing reading journal for "${row.title}"...`, async () => {
         try {
           setSyncProgress(15, `Loading "${row.title}" & journal from StoryGraph...`);
-          const bookUrl = `${BASE_URL}/books/${encodeURIComponent(mapping.bookId)}`;
+          const bookUrl = `${BASE_URL}/books/${enc(mapping.bookId)}`;
           const html = await fetchStoryGraphHtml(bookUrl);
           let pageInfo = parseStoryGraphBookPage(html, mapping.bookId);
           if (!pageInfo.csrf) throw new Error('Could not find fresh CSRF token on book page.');
-          const activeBookUrl = `${BASE_URL}/books/${encodeURIComponent(pageInfo.bookId)}`;
+          const activeBookUrl = `${BASE_URL}/books/${enc(pageInfo.bookId)}`;
 
           if (pageInfo.status === 'read') {
             let histMarked = false;
@@ -4113,17 +4366,17 @@
             await sleepMs(150);
             try {
               await postStoryGraphForm(
-                `${BASE_URL}/update-status.js?book_id=${encodeURIComponent(pageInfo.bookId)}&status=currently-reading`,
-                `authenticity_token=${encodeURIComponent(pageInfo.csrf)}`,
+                `${BASE_URL}/update-status.js?book_id=${enc(pageInfo.bookId)}&status=currently-reading`,
+                `authenticity_token=${enc(pageInfo.csrf)}`,
                 activeBookUrl,
                 pageInfo.csrf
               );
               pageInfo.status = 'currently-reading';
             } catch (err) {
-              if (String(err && err.message ? err.message : err).includes('422')) {
+              if (errMsg(err).includes('422')) {
                 await postStoryGraphForm(
-                  `${BASE_URL}/update-status.js?book_id=${encodeURIComponent(pageInfo.bookId)}&status=rereading`,
-                  `authenticity_token=${encodeURIComponent(pageInfo.csrf)}`,
+                  `${BASE_URL}/update-status.js?book_id=${enc(pageInfo.bookId)}&status=rereading`,
+                  `authenticity_token=${enc(pageInfo.csrf)}`,
                   activeBookUrl,
                   pageInfo.csrf
                 );
@@ -4154,13 +4407,8 @@
           const summary = `Journal synced for "${row.title}": ${res.posted} session(s) posted${res.skipped ? ', ' + res.skipped + ' already recorded' : ''}.`;
           setSyncProgress(100, summary);
           setBanner(summary, res.posted > 0 ? 'ok' : 'muted');
-        } catch (err) {
-          setSyncProgress(
-            Math.max(15, syncProgState.real || 15),
-            String(err && err.message ? err.message : err),
-            'err',
-            'Failed'
-          );
+      } catch (err) {
+          failSyncProgress(err);
           throw err;
         }
       });
@@ -4191,6 +4439,35 @@
           markSynced
             ? `Marked session as synced for "${row.title}".`
             : `Re-queued session for "${row.title}" — click Sync Now or Sync Journal to post it.`,
+          'ok'
+        );
+      });
+    }
+
+    async function skipSessionAction(row, sessionId, skip) {
+      if (!row || !sessionId) return;
+      const sess = getBookHistorySessions(historyData, row).find((s) => s.sessionId === sessionId);
+      if (!sess) return;
+      if (skip && (sess.syncedToJournal || sess.syncStatus === 'synced')) return;
+      await runExclusive(skip ? 'Skipping reading session...' : 'Restoring reading session...', async () => {
+        const patch = {
+          syncStatus: skip ? 'skipped' : 'pending',
+          syncedToJournal: false,
+          prePostRemoteIds: null,
+          candidateJournalEntryIds: null
+        };
+        if (updateHistorySessionLedger(historyData, row, sessionId, patch)) {
+          await saveHistoryData();
+        }
+        if (row.mapping && invalidateBookCleanupCache(row.mapping)) {
+          await saveMapData();
+        }
+        historyOpenByKey[row.key] = true;
+        renderBooks({ anchorKey: row.key });
+        setBanner(
+          skip
+            ? `Skipped session for "${row.title}". Click Restore anytime to include it again.`
+            : `Restored session for "${row.title}".`,
           'ok'
         );
       });
@@ -4510,7 +4787,7 @@
     }
 
     function updateJournalNotePreview() {
-      const el = container.querySelector('#sg-note-preview');
+      const el = $('#sg-note-preview');
       if (!el) return;
       if (!includeJournalNotes) {
         el.textContent = 'Note preview: (blank — no duration note posted)';
@@ -4521,9 +4798,9 @@
     }
 
     function updateCookieBadge() {
-      const badge = container.querySelector('#sg-cookie-badge');
+      const badge = $('#sg-cookie-badge');
       if (badge) badge.textContent = cookieSummaryText();
-      const pill = container.querySelector('#sg-session-pill');
+      const pill = $('#sg-session-pill');
       const keys = Object.keys(cookieMap || {}).filter((k) => Boolean(cookieMap[k]));
       const hasSess = Boolean(cookieMap._storygraph_session);
       if (pill) {
@@ -4541,7 +4818,7 @@
           pill.title = 'Click Verify Session in Account Settings to test';
         }
       }
-      const hint = container.querySelector('#sg-cookie-hint');
+      const hint = $('#sg-cookie-hint');
       if (hint) {
         if (keys.length === 0) {
           hint.textContent = 'Accepts DevTools cookie header, Cookie-Editor JSON, Netscape cookies.txt, or cURL';
@@ -4555,7 +4832,7 @@
           hint.className = 'sg-err';
         }
       }
-      const meter = container.querySelector('#sg-header-meter');
+      const meter = $('#sg-header-meter');
       if (meter) {
         const bytes = measureHeaderBytes(buildHeaders());
         const kb = (bytes / 1024).toFixed(1);
@@ -4589,29 +4866,43 @@
             'ok'
           );
         } catch (err) {
-          setSyncProgress(
-            Math.max(25, syncProgState.real || 25),
-            String(err && err.message ? err.message : err),
-            'err',
-            'Connection failed'
-          );
+          failSyncProgress(err, 25, 'Connection failed');
           throw err;
         }
       });
     }
 
     async function linkBook(row, selection) {
-      setSyncProgress(35, `Linking "${row.title}" to StoryGraph...`, 'active', 'Linking');
+      const existingMatch = findMappingForBook(mapData, row);
+      const prev = existingMatch ? existingMatch.entry : (mapData.books[row.sdPath] || null);
+      if (prev && prev.bookId === selection.bookId) {
+        activeLinkKey = null;
+        renderBooks({ anchorKey: row.key });
+        setBanner('Already linked to this StoryGraph edition.', 'muted');
+        return;
+      }
+      const isChanging = Boolean(prev);
+      setSyncProgress(
+        35,
+        isChanging
+          ? `Switching "${row.title}" to edition ${selection.bookId}...`
+          : `Linking "${row.title}" to StoryGraph...`,
+        'active',
+        isChanging ? 'Switching edition' : 'Linking'
+      );
+      if (existingMatch && existingMatch.key && existingMatch.key !== row.sdPath) {
+        delete mapData.books[existingMatch.key];
+      }
       mapData.books[row.sdPath] = {
         bookId: selection.bookId,
-        title: selection.title || row.title,
-        author: selection.author || row.author,
+        title: selection.title || (prev && prev.title) || row.title,
+        author: selection.author || (prev && prev.author) || row.author,
         sdPath: row.sdPath,
         normFilename: extractFilenameMeta(row.sdPath).normFilename,
-        documentHash: row.documentHash || '',
-        trackingMode: selection.trackingMode || 'percentage',
+        documentHash: row.documentHash || (prev && prev.documentHash) || '',
+        trackingMode: selection.trackingMode || (prev && prev.trackingMode) || 'percentage',
         pageCount: selection.pages || 0,
-        status: selection.status || 'currently-reading',
+        status: selection.status || (prev && prev.status) || 'currently-reading',
         lastSyncedPercent: selection.percent ?? null,
         lastSyncedAt: null
       };
@@ -4619,7 +4910,7 @@
       try {
         await saveMapData();
       } catch (err) {
-        setSyncProgress(35, String(err && err.message ? err.message : err), 'err', 'Link failed');
+        setSyncProgress(35, errMsg(err), 'err', isChanging ? 'Switch failed' : 'Link failed');
         throw err;
       }
       stagedBooks.delete(row.sdPath);
@@ -4627,7 +4918,7 @@
       delete includeAudioByKey[row.key];
       delete searchResultsByKey[row.key];
       activeLinkKey = null;
-      if ((selection.status || 'currently-reading') === 'read') {
+      if ((mapData.books[row.sdPath].status || 'currently-reading') === 'read') {
         sectionOpenState.read = true;
       } else {
         sectionOpenState.reading = true;
@@ -4636,8 +4927,31 @@
       renderBooks({ scrollToKey: row.key, scrollBlock: 'center', forceScroll: true });
       renderSdBrowser();
       renderIgnoredBooks();
-      setSyncProgress(100, `100% — Linked "${row.title}" to StoryGraph`, 'done', 'Linked');
-      setBanner(`Linked "${row.title}" to StoryGraph (${selection.bookId}).`, 'ok');
+      if (isChanging) {
+        setSyncProgress(100, `100% — Switched "${row.title}" to edition ${selection.bookId}`, 'done', 'Edition updated');
+        setBanner(`Switched "${row.title}" to edition ${selection.bookId} — click Pull or Sync Now to refresh.`, 'ok');
+      } else {
+        setSyncProgress(100, `100% — Linked "${row.title}" to StoryGraph`, 'done', 'Linked');
+        setBanner(`Linked "${row.title}" to StoryGraph (${selection.bookId}).`, 'ok');
+      }
+    }
+
+    async function fetchAndResolveBookPage(mapping, updateMappingBookId = false) {
+      const bookUrl = `${BASE_URL}/books/${enc(mapping.bookId)}`;
+      const html = await fetchStoryGraphHtml(bookUrl);
+      let pageInfo = parseStoryGraphBookPage(html, mapping.bookId);
+      if (pageInfo.status === 'none' && pageInfo.otherEditionId) {
+        const otherHtml = await fetchStoryGraphHtml(`${BASE_URL}/books/${enc(pageInfo.otherEditionId)}`);
+        const otherInfo = parseStoryGraphBookPage(otherHtml, pageInfo.otherEditionId);
+        if (otherInfo.status !== 'none') {
+          pageInfo = otherInfo;
+          if (updateMappingBookId) {
+            mapping.bookId = otherInfo.bookId;
+            invalidateBookCleanupCache(mapping);
+          }
+        }
+      }
+      return { pageInfo, bookUrl };
     }
 
     async function syncBookCore(row, opts = {}) {
@@ -4683,21 +4997,7 @@
       }
 
       if (opts.onStage) opts.onStage('fetching');
-      const bookUrl = `${BASE_URL}/books/${encodeURIComponent(mapping.bookId)}`;
-      const html = await fetchStoryGraphHtml(bookUrl);
-      let pageInfo = parseStoryGraphBookPage(html, mapping.bookId);
-
-      if (pageInfo.status === 'none' && pageInfo.otherEditionId) {
-        const otherHtml = await fetchStoryGraphHtml(
-          `${BASE_URL}/books/${encodeURIComponent(pageInfo.otherEditionId)}`
-        );
-        const otherInfo = parseStoryGraphBookPage(otherHtml, pageInfo.otherEditionId);
-        if (otherInfo.status !== 'none') {
-          pageInfo = otherInfo;
-          mapping.bookId = otherInfo.bookId;
-          invalidateBookCleanupCache(mapping);
-        }
-      }
+      let { pageInfo, bookUrl } = await fetchAndResolveBookPage(mapping, true);
 
       if (!pageInfo.csrf) {
         throw new Error('Could not find fresh CSRF token on book page.');
@@ -4762,7 +5062,7 @@
 
       if (opts.onStage) opts.onStage('posting');
       await sleepMs(150);
-      const activeBookUrl = `${BASE_URL}/books/${encodeURIComponent(pageInfo.bookId)}`;
+      const activeBookUrl = `${BASE_URL}/books/${enc(pageInfo.bookId)}`;
       let currentStatus = pageInfo.status;
 
       const computeProgressTarget = (info) => {
@@ -4809,11 +5109,11 @@
       const postStatusRead = async () => {
         if (didPriorPost) await sleepMs(150);
         if (opts.onStage) opts.onStage('marking-read');
-        const readUrl = `${BASE_URL}/update-status.js?book_id=${encodeURIComponent(pageInfo.bookId)}&status=read`;
+        const readUrl = `${BASE_URL}/update-status.js?book_id=${enc(pageInfo.bookId)}&status=read`;
         try {
           await postStoryGraphForm(
             readUrl,
-            `authenticity_token=${encodeURIComponent(pageInfo.csrf)}`,
+            `authenticity_token=${enc(pageInfo.csrf)}`,
             activeBookUrl,
             pageInfo.csrf
           );
@@ -4851,11 +5151,11 @@
       } else {
         if (currentStatus !== 'currently-reading' && currentStatus !== 'rereading') {
           const tryPostStatus = async (statusSlug) => {
-            const statusUrl = `${BASE_URL}/update-status.js?book_id=${encodeURIComponent(pageInfo.bookId)}&status=${statusSlug}`;
+            const statusUrl = `${BASE_URL}/update-status.js?book_id=${enc(pageInfo.bookId)}&status=${statusSlug}`;
             try {
               await postStoryGraphForm(
                 statusUrl,
-                `authenticity_token=${encodeURIComponent(pageInfo.csrf)}`,
+                `authenticity_token=${enc(pageInfo.csrf)}`,
                 activeBookUrl,
                 pageInfo.csrf
               );
@@ -4880,7 +5180,7 @@
           try {
             await tryPostStatus('currently-reading');
           } catch (err) {
-            if (String(err && err.message ? err.message : err).includes('422')) {
+            if (errMsg(err).includes('422')) {
               await tryPostStatus('rereading');
             } else {
               throw err;
@@ -5019,13 +5319,8 @@
             hideSyncProgress();
             setBanner(res.summary, 'muted');
           }
-        } catch (err) {
-          setSyncProgress(
-            Math.max(15, syncProgState.real || 15),
-            String(err && err.message ? err.message : err),
-            'err',
-            'Failed'
-          );
+      } catch (err) {
+          failSyncProgress(err);
           throw err;
         }
       });
@@ -5104,7 +5399,7 @@
               );
             } catch (err) {
               failed++;
-              lastError = String(err && err.message ? err.message : err);
+              lastError = errMsg(err);
               const lower = lastError.toLowerCase();
               if (lower.includes('expired') || lower.includes('cloudflare') || lower.includes('blocked')) {
                 break;
@@ -5203,7 +5498,7 @@
             try {
               const loadingPct = Math.round(((i + 0.2) / total) * 100);
               setSyncProgress(loadingPct, `Syncing dates ${i + 1} of ${total} (${loadingPct}%) — "${row.title}" (loading page...)`);
-              const bookUrl = `${BASE_URL}/books/${encodeURIComponent(mapping.bookId)}`;
+              const bookUrl = `${BASE_URL}/books/${enc(mapping.bookId)}`;
               const html = await fetchStoryGraphHtml(bookUrl);
               let pageInfo = parseStoryGraphBookPage(html, mapping.bookId);
               if (!pageInfo.csrf) {
@@ -5224,7 +5519,7 @@
               );
             } catch (err) {
               failed++;
-              lastError = String(err && err.message ? err.message : err);
+              lastError = errMsg(err);
               const lower = lastError.toLowerCase();
               if (lower.includes('expired') || lower.includes('cloudflare') || lower.includes('blocked')) {
                 break;
@@ -5338,7 +5633,7 @@
               setSyncProgress(donePct, `${actLabel} ${i + 1} of ${total} (${donePct}%) — "${row.title}"`);
             } catch (err) {
               failed++;
-              lastError = String(err && err.message ? err.message : err);
+              lastError = errMsg(err);
               const lower = lastError.toLowerCase();
               if (
                 lower.includes('expired') ||
@@ -5419,13 +5714,8 @@
               : `"${row.title}" journal is already clean.`;
           setSyncProgress(100, msg);
           setBanner(msg, res.deleted > 0 || res.updated > 0 ? 'ok' : 'muted');
-        } catch (err) {
-          setSyncProgress(
-            Math.max(15, syncProgState.real || 15),
-            String(err && err.message ? err.message : err),
-            'err',
-            'Failed'
-          );
+      } catch (err) {
+          failSyncProgress(err);
           throw err;
         }
       });
@@ -5443,19 +5733,17 @@
       await runExclusive(`Marking "${row.title}" as Read...`, async () => {
         try {
           setSyncProgress(20, `Loading "${row.title}" from StoryGraph...`);
-          const bookUrl = `${BASE_URL}/books/${encodeURIComponent(mapping.bookId)}`;
-          const html = await fetchStoryGraphHtml(bookUrl);
-          let pageInfo = parseStoryGraphBookPage(html, mapping.bookId);
+          let { pageInfo, bookUrl } = await fetchAndResolveBookPage(mapping, true);
           if (!pageInfo.csrf) throw new Error('Could not find fresh CSRF token on book page.');
 
           if (pageInfo.status !== 'read') {
             setSyncProgress(65, `Marking "${row.title}" as Read...`);
             await sleepMs(150);
-            const readUrl = `${BASE_URL}/update-status.js?book_id=${encodeURIComponent(pageInfo.bookId)}&status=read`;
+            const readUrl = `${BASE_URL}/update-status.js?book_id=${enc(pageInfo.bookId)}&status=read`;
             try {
               await postStoryGraphForm(
                 readUrl,
-                `authenticity_token=${encodeURIComponent(pageInfo.csrf)}`,
+                `authenticity_token=${enc(pageInfo.csrf)}`,
                 bookUrl,
                 pageInfo.csrf
               );
@@ -5498,40 +5786,410 @@
           const dateNote = dateRes.updated ? ' (dates synced)' : '';
           setSyncProgress(100, `Marked "${row.title}" as Read on StoryGraph${dateNote}.`);
           setBanner(`Marked "${row.title}" as Read on StoryGraph${dateNote}.`, 'ok');
-        } catch (err) {
-          setSyncProgress(
-            Math.max(15, syncProgState.real || 15),
-            String(err && err.message ? err.message : err),
-            'err',
-            'Failed'
-          );
+      } catch (err) {
+          failSyncProgress(err);
           throw err;
         }
       });
     }
 
-    async function compactOutbox() {
-      let ok = false;
-      try {
-        ok = await confirmAction(
-          `Compact events.jsonl (${outboxBytes} B) down to the latest snapshot per book?`
-        );
-      } catch (err) {
-        setBanner(String(err && err.message ? err.message : err), 'err');
+    async function setBookShelfStatus(row, targetStatus) {
+      const mapping = row && row.mapping;
+      if (!mapping || !mapping.bookId) return;
+      const folderHint = getSdFolderStatusHint(row.sdPath);
+      const skipConfirm =
+        targetStatus === 'currently-reading' ||
+        (folderHint && folderHint === targetStatus);
+      const confirmMessages = {
+        paused: `Mark "${row.title}" as Paused on StoryGraph?`,
+        'did-not-finish': `Mark "${row.title}" as Did Not Finish (DNF) on StoryGraph?`,
+        rereading: `Start a reread of "${row.title}" on StoryGraph?`
+      };
+      if (!skipConfirm && confirmMessages[targetStatus]) {
+        const ok = await confirmAction(confirmMessages[targetStatus]);
+        if (!ok) return;
+      }
+
+      const startLabel =
+        targetStatus === 'paused'
+          ? `Pausing "${row.title}"...`
+          : targetStatus === 'did-not-finish'
+            ? `Marking DNF for "${row.title}"...`
+            : targetStatus === 'rereading'
+              ? `Starting reread for "${row.title}"...`
+              : `Resuming "${row.title}"...`;
+
+      await runExclusive(startLabel, async () => {
+        try {
+          setSyncProgress(20, `Loading "${row.title}" from StoryGraph...`);
+          let { pageInfo } = await fetchAndResolveBookPage(mapping, true);
+          if (!pageInfo.csrf) throw new Error('Could not find fresh CSRF token on book page.');
+          const activeBookUrl = `${BASE_URL}/books/${enc(pageInfo.bookId)}`;
+
+          let appliedStatus = targetStatus;
+          if (pageInfo.status !== targetStatus) {
+            setSyncProgress(65, startLabel);
+            await sleepMs(150);
+            const postStatus = async (slug) => {
+              const statusUrl = `${BASE_URL}/update-status.js?book_id=${enc(pageInfo.bookId)}&status=${enc(slug)}`;
+              try {
+                await postStoryGraphForm(
+                  statusUrl,
+                  `authenticity_token=${enc(pageInfo.csrf)}`,
+                  activeBookUrl,
+                  pageInfo.csrf
+                );
+                appliedStatus = slug;
+              } catch (err) {
+                if (isRelay502Error(err)) {
+                  const recheck = await recheckBookPageAfter502(activeBookUrl, pageInfo.bookId);
+                  if (recheck.status === slug || (targetStatus === 'currently-reading' && recheck.status === 'rereading')) {
+                    pageInfo = recheck;
+                    appliedStatus = recheck.status;
+                    return;
+                  }
+                }
+                throw err;
+              }
+            };
+            try {
+              await postStatus(targetStatus);
+            } catch (err) {
+              if (targetStatus === 'currently-reading' && errMsg(err).includes('422')) {
+                await postStatus('rereading');
+              } else {
+                throw err;
+              }
+            }
+          }
+
+          mapping.status = appliedStatus;
+          mapping.lastSyncedAt = new Date().toISOString();
+          invalidateBookCleanupCache(mapping);
+          if (targetStatus === 'rereading') {
+            mapping.lastSyncedPercent = 0;
+            mapping.lastSyncedStartDate = '';
+            mapping.lastSyncedFinishDate = '';
+            await saveMapData();
+            if (outboxBooks.has(row.sdPath) && (outboxBooks.get(row.sdPath).percent ?? 0) >= 100) {
+              const preHist = mergeEventsIntoHistory(historyData, outboxRaw);
+              if (preHist.changed) {
+                historyData = preHist.history;
+                await saveHistoryData();
+              }
+              await writePluginText(EVENTS_FILE, removeBookFromEventsJsonl(outboxRaw, row.sdPath));
+              await loadLocalState();
+            }
+            sectionOpenState.reading = true;
+          } else {
+            await saveMapData();
+          }
+
+          flashKey = row.key;
+          renderBooks({ scrollToKey: row.key, scrollBlock: 'nearest' });
+          renderSdBrowser();
+          const doneMsg =
+            targetStatus === 'paused'
+              ? `Marked "${row.title}" as Paused on StoryGraph.`
+              : targetStatus === 'did-not-finish'
+                ? `Marked "${row.title}" as Did Not Finish on StoryGraph.`
+                : targetStatus === 'rereading'
+                  ? `Started rereading "${row.title}" on StoryGraph.`
+                  : `Resumed "${row.title}" on StoryGraph.`;
+          setSyncProgress(100, doneMsg, 'done');
+          setBanner(doneMsg, 'ok');
+        } catch (err) {
+          failSyncProgress(err, 20, 'Failed');
+          throw err;
+        }
+      });
+    }
+
+    async function loadMyClippings() {
+      const res = await fetch(`/download?path=${enc('/My Clippings.txt')}`, { cache: 'no-store' });
+      if (res.status === 404) {
+        clippingsCache = [];
+        clippingsError = 'No /My Clippings.txt found on SD card.';
+        return clippingsCache;
+      }
+      if (!res.ok) {
+        throw new Error(`Read /My Clippings.txt failed: HTTP ${res.status}`);
+      }
+      clippingsCache = parseMyClippings(await res.text());
+      clippingsError = '';
+      return clippingsCache;
+    }
+
+    async function toggleSessionQuoteAction(row, sessionId, clipId) {
+      if (!row || !clipId) return;
+      if (clippingsCache === null) {
+        await loadMyClippings();
+      }
+      const clip = (clippingsCache || []).find((c) => c && c.clipId === clipId);
+      if (!clip) return;
+      const sessions = getBookHistorySessions(historyData, row);
+      const targetSid =
+        sessionId ||
+        quoteTargetSidByKey[row.key] ||
+        (sessions.filter((s) => !s.syncedToJournal && s.syncStatus !== 'synced' && s.syncStatus !== 'skipped').slice(-1)[0] || {}).sessionId;
+      const sess = sessions.find((s) => s.sessionId === targetSid);
+      if (!sess) {
+        setBanner('No pending reading session found to attach this quote to. Use Post instead.', 'muted');
         return;
       }
-      if (!ok) return;
-      await runExclusive('Saving history & compacting events.jsonl...', async () => {
-        const preHist = mergeEventsIntoHistory(historyData, outboxRaw);
-        if (preHist.changed) {
-          historyData = preHist.history;
+      await runExclusive('Updating session quote...', async () => {
+        const curQuotes = Array.isArray(sess.quotes) ? sess.quotes.slice() : [];
+        const idx = curQuotes.indexOf(clip.text);
+        const added = idx === -1;
+        if (added) curQuotes.push(clip.text);
+        else curQuotes.splice(idx, 1);
+        if (updateHistorySessionLedger(historyData, row, sess.sessionId, { quotes: curQuotes })) {
           await saveHistoryData();
         }
-        const compacted = compactEventsJsonl(outboxRaw, historyData);
-        await writePluginText(EVENTS_FILE, compacted);
-        await loadLocalState();
-        renderAll();
-        setBanner(`Compacted events.jsonl (${outboxBytes} / ${OUTBOX_LIMIT_BYTES} B).`, 'ok');
+        if (row.mapping && invalidateBookCleanupCache(row.mapping)) {
+          await saveMapData();
+        }
+        historyOpenByKey[row.key] = true;
+        activeQuotesKey = row.key;
+        renderBooks({ anchorKey: row.key });
+        setBanner(
+          added
+            ? `Attached highlight to session for "${row.title}". Sync to post it to StoryGraph.`
+            : `Removed highlight from session for "${row.title}".`,
+          'ok'
+        );
+      });
+    }
+
+    async function postStandaloneQuoteAction(row, clipId) {
+      const mapping = row && row.mapping;
+      if (!mapping || !mapping.bookId || !clipId) return;
+      if (clippingsCache === null) {
+        await loadMyClippings();
+      }
+      const clip = (clippingsCache || []).find((c) => c && c.clipId === clipId);
+      if (!clip) return;
+      await runExclusive(`Posting quote for "${row.title}"...`, async () => {
+        try {
+          setSyncProgress(25, `Posting quote for "${row.title}"...`, 'active', 'Posting');
+          const { pageInfo } = await fetchAndResolveBookPage(mapping, false);
+          if (!pageInfo.csrf) throw new Error('Could not find fresh CSRF token on book page.');
+          const activeBookUrl = `${BASE_URL}/books/${enc(pageInfo.bookId)}`;
+          const usePages = pageInfo.progressType === 'pages' && pageInfo.bookNumOfPages > 0;
+          const basePct =
+            mapping.lastSyncedPercent !== null && mapping.lastSyncedPercent !== undefined
+              ? mapping.lastSyncedPercent
+              : row.devicePercent ?? pageInfo.lastReachedPercent ?? 0;
+          const progressValue = usePages
+            ? Math.max(0, Math.min(pageInfo.bookNumOfPages, Math.round((basePct / 100) * pageInfo.bookNumOfPages)))
+            : basePct;
+          const dateIso = clip.date || localIsoDateFromTs(Math.floor(Date.now() / 1000));
+          const note = formatSessionJournalNote({ quotes: [clip.text] }, false, deviceLabel);
+          setSyncProgress(70, `Posting quote for "${row.title}"...`, 'active', 'Posting');
+          await postStoryGraphForm(
+            `${BASE_URL}/update-progress-with-note`,
+            buildDatedProgressFormBody({
+              bookId: pageInfo.bookId,
+              csrf: pageInfo.csrf,
+              usePages,
+              progressValue,
+              dateIso,
+              note
+            }),
+            activeBookUrl,
+            pageInfo.csrf
+          );
+          if (invalidateBookCleanupCache(mapping)) {
+            await saveMapData();
+          }
+          const msg = `Posted highlight quote for "${row.title}" to StoryGraph journal.`;
+          setSyncProgress(100, msg, 'done', 'Quote posted');
+          setBanner(msg, 'ok');
+        } catch (err) {
+          failSyncProgress(err, 25, 'Failed');
+          throw err;
+        }
+      });
+    }
+
+    async function pullBookStatusCore(row) {
+      const mapping = row && row.mapping;
+      if (!mapping || !mapping.bookId) {
+        return { changed: false, changes: [], pageInfo: null, status: 'none', remotePct: null };
+      }
+      const { pageInfo } = await fetchAndResolveBookPage(mapping, false);
+      const res = applyPulledBookState(mapping, pageInfo);
+      return Object.assign({ pageInfo }, res);
+    }
+
+    async function pullBookStatus(row) {
+      if (!row || !row.mapping || !row.mapping.bookId) return;
+      await runExclusive(`Pulling StoryGraph status for "${row.title}"...`, async () => {
+        try {
+          setSyncProgress(30, `Pulling status for "${row.title}" from StoryGraph...`, 'active', 'Pulling');
+          const res = await pullBookStatusCore(row);
+          if (res.changed) {
+            await saveMapData();
+            if (res.status === 'read') sectionOpenState.read = true;
+          }
+          flashKey = row.key;
+          renderBooks({ anchorKey: row.key });
+          renderSdBrowser();
+          const summary = res.changed
+            ? `Pulled "${row.title}": ${res.changes.join(', ')}.`
+            : `"${row.title}" already matches StoryGraph (${formatStatusLabel(res.status)}${res.remotePct !== null ? ', ' + res.remotePct + '%' : ''}).`;
+          setSyncProgress(100, summary, 'done', res.changed ? 'Pulled' : 'Up to date');
+          setBanner(summary, res.changed ? 'ok' : 'muted');
+        } catch (err) {
+          failSyncProgress(err, 20, 'Pull failed');
+          throw err;
+        }
+      });
+    }
+
+    async function pullAllStatuses() {
+      const linkedRows = buildBookRows().filter((r) => r && r.mapping && r.mapping.bookId);
+      if (linkedRows.length === 0) {
+        setBanner('Link at least one book to StoryGraph first.', 'muted');
+        return;
+      }
+
+      const pacingMs =
+        typeof globalThis.__SG_CLEAN_PACING_MS === 'number'
+          ? globalThis.__SG_CLEAN_PACING_MS
+          : CLEAN_JOURNALS_PACING_MS;
+      const total = linkedRows.length;
+      await runExclusive(`Pulling status from StoryGraph (${total} book(s))...`, async () => {
+        beginBatchCancelScope();
+        try {
+          let updated = 0;
+          let unchanged = 0;
+          let failed = 0;
+          let cancelled = false;
+          let lastError = '';
+
+          setSyncProgress(0, `Pulling Status (0/${total})...`, 'active', 'Pulling');
+
+          for (let i = 0; i < total; i++) {
+            if (syncProgState.cancelRequested) {
+              cancelled = true;
+              break;
+            }
+            const row = linkedRows[i];
+            if (i > 0 && pacingMs > 0) {
+              await sleepMs(pacingMs);
+              if (syncProgState.cancelRequested) {
+                cancelled = true;
+                break;
+              }
+            }
+            const pct = Math.round(((i + 0.3) / total) * 100);
+            setSyncProgress(pct, `Pulling ${i + 1} of ${total} (${pct}%) — "${row.title}"...`, 'active', 'Pulling');
+            setBanner(`Pulling status ${i + 1}/${total}: "${row.title}"...`, 'muted');
+            try {
+              const res = await pullBookStatusCore(row);
+              if (res.changed) {
+                updated++;
+                await saveMapData();
+              } else {
+                unchanged++;
+              }
+              const donePct = Math.round(((i + 1) / total) * 100);
+              setSyncProgress(
+                donePct,
+                `${res.changed ? 'Updated' : 'Matched'} ${i + 1} of ${total} (${donePct}%) — "${row.title}"`,
+                'active',
+                'Pulling'
+              );
+            } catch (err) {
+              failed++;
+              lastError = errMsg(err);
+              const lower = lastError.toLowerCase();
+              if (
+                lower.includes('expired') ||
+                lower.includes('cloudflare') ||
+                lower.includes('blocked') ||
+                lower.includes('http 401') ||
+                lower.includes('http 403')
+              ) {
+                break;
+              }
+            }
+          }
+
+          renderBooks();
+          renderSdBrowser();
+
+          if (cancelled) {
+            const donePct = Math.round(((updated + unchanged) / total) * 100);
+            const failPart = failed ? `, ${failed} failed` : '';
+            setSyncProgress(
+              donePct,
+              `Cancelled after ${updated + unchanged}/${total}: ${updated} updated, ${unchanged} unchanged${failPart}`,
+              'cancelled',
+              'Cancelled'
+            );
+            setBanner(
+              `Pull status cancelled (${updated} updated, ${unchanged} unchanged${failPart}).`,
+              failed > 0 ? 'err' : 'muted'
+            );
+          } else if (failed > 0) {
+            const failPct = Math.min(99, Math.round(((updated + unchanged) / total) * 100));
+            setSyncProgress(
+              failPct,
+              `Pull status stopped: ${updated} updated, ${unchanged} unchanged, ${failed} failed`,
+              'err',
+              'Pull failed'
+            );
+            setBanner(
+              `Pull status finished: ${updated} updated, ${unchanged} unchanged, ${failed} failed (${lastError}).`,
+              'err'
+            );
+          } else {
+            const msg = `Pulled status for ${total} book(s): ${updated} updated, ${unchanged} unchanged.`;
+            setSyncProgress(100, `100% — ${msg}`, 'done', updated > 0 ? 'Pulled' : 'Up to date');
+            setBanner(msg, updated > 0 ? 'ok' : 'muted');
+          }
+        } finally {
+          endBatchCancelScope();
+        }
+      });
+    }
+
+    async function compactOutbox(opts) {
+      const skipConfirm = Boolean(opts && opts.skipConfirm === true);
+      if (!skipConfirm) {
+        let ok = false;
+        try {
+          ok = await confirmAction(
+            `Compact events.jsonl (${outboxBytes} B) down to the latest snapshot per book?`
+          );
+        } catch (err) {
+          setBanner(errMsg(err), 'err');
+          return;
+        }
+        if (!ok) return;
+      }
+      await runExclusive('Saving history & compacting events.jsonl...', async () => {
+        setSyncProgress(35, 'Saving sessions & compacting events.jsonl...', 'active', 'Compacting');
+        try {
+          const preHist = mergeEventsIntoHistory(historyData, outboxRaw);
+          if (preHist.changed) {
+            historyData = preHist.history;
+            await saveHistoryData();
+          }
+          const compacted = compactEventsJsonl(outboxRaw, historyData);
+          await writePluginText(EVENTS_FILE, compacted);
+          await loadLocalState();
+          renderAll();
+          const msg = `Compacted events.jsonl (${outboxBytes} / ${OUTBOX_LIMIT_BYTES} B).`;
+          setSyncProgress(100, msg, 'done', 'Compacted');
+          scheduleSyncAutoHide(1200);
+          setBanner(msg, 'ok');
+        } catch (err) {
+          failSyncProgress(err, 35, 'Compact failed');
+          throw err;
+        }
       });
     }
 
@@ -5586,7 +6244,7 @@
     }
 
     function importSettingsJson() {
-      const fileInput = container.querySelector('#sg-settings-file');
+      const fileInput = $('#sg-settings-file');
       if (fileInput && typeof fileInput.click === 'function') {
         fileInput.value = '';
         fileInput.click();
@@ -5617,12 +6275,12 @@
     }
 
     function toggleSessionHistoryImportBox(forceOpen) {
-      const box = container.querySelector('#sg-history-import-box');
+      const box = $('#sg-history-import-box');
       if (!box) return;
       const shouldOpen = forceOpen !== undefined ? Boolean(forceOpen) : !box.classList.contains('show');
       box.classList.toggle('show', shouldOpen);
       if (shouldOpen) {
-        const ta = container.querySelector('#sg-history-textarea');
+        const ta = $('#sg-history-textarea');
         if (ta && typeof ta.focus === 'function') ta.focus();
       }
     }
@@ -5630,8 +6288,8 @@
     async function handleSessionHistoryFileSelect(e) {
       const input = e && e.target;
       const file = input && input.files && input.files[0];
-      const statusEl = container.querySelector('#sg-history-file-status');
-      const ta = container.querySelector('#sg-history-textarea');
+      const statusEl = $('#sg-history-file-status');
+      const ta = $('#sg-history-textarea');
       if (!file) {
         if (statusEl) statusEl.textContent = '';
         return;
@@ -5659,7 +6317,7 @@
     }
 
     async function runSessionHistoryImport() {
-      const ta = container.querySelector('#sg-history-textarea');
+      const ta = $('#sg-history-textarea');
       const raw = ta ? String(ta.value || '').trim() : '';
       if (!raw) {
         setBanner('Paste session history JSON/JSONL or choose a file first.', 'err');
@@ -5688,8 +6346,8 @@
         renderBooks();
         if (res.importedSessions > 0) {
           if (ta) ta.value = '';
-          const fileInput = container.querySelector('#sg-history-file');
-          const statusEl = container.querySelector('#sg-history-file-status');
+          const fileInput = $('#sg-history-file');
+          const statusEl = $('#sg-history-file-status');
           if (fileInput) fileInput.value = '';
           if (statusEl) statusEl.textContent = '';
           toggleSessionHistoryImportBox(false);
@@ -5707,12 +6365,12 @@
     }
 
     function syncSettingsInputs() {
-      const cInput = container.querySelector('#sg-cookie-input');
-      const uInput = container.querySelector('#sg-ua-input');
-      const acInput = container.querySelector('#sg-auto-compact');
-      const owInput = container.querySelector('#sg-overwrite-lower');
-      const jnInput = container.querySelector('#sg-journal-notes');
-      const dlInput = container.querySelector('#sg-device-label');
+      const cInput = $('#sg-cookie-input');
+      const uInput = $('#sg-ua-input');
+      const acInput = $('#sg-auto-compact');
+      const owInput = $('#sg-overwrite-lower');
+      const jnInput = $('#sg-journal-notes');
+      const dlInput = $('#sg-device-label');
       if (cInput) cInput.value = lsGet(LS_COOKIE_KEY, '');
       if (uInput) uInput.value = userAgent || '';
       if (acInput) acInput.checked = autoCompact;
@@ -5724,7 +6382,7 @@
     }
 
     function renderHeaderStats() {
-      const statsEl = container.querySelector('#sg-header-stats');
+      const statsEl = $('#sg-header-stats');
       const rows = buildBookRows();
       const readingCount = rows.filter((r) => classifyBookRow(r) === 'reading').length;
       const readCount = rows.filter((r) => classifyBookRow(r) === 'read').length;
@@ -5743,7 +6401,7 @@
         }
         statsEl.className = outboxBytes >= OUTBOX_WARN_BYTES ? 'sg-err' : 'sg-muted';
       }
-      const toolsBadge = container.querySelector('#sg-tools-badge');
+      const toolsBadge = $('#sg-tools-badge');
       if (toolsBadge) {
         const nearCap = outboxBytes >= OUTBOX_WARN_BYTES;
         const ignoredCount = Object.keys((mapData && mapData.ignored) || {}).length;
@@ -5753,7 +6411,19 @@
           : `Clean Journals · Outbox ${outboxBytes} B${ignNote}`;
         toolsBadge.className = nearCap ? 'sg-err' : 'sg-muted';
       }
-      const tabsEl = container.querySelector('#sg-filter-tabs');
+      const outboxAlertEl = $('#sg-outbox-alert');
+      if (outboxAlertEl) {
+        const showAlert = outboxBytes >= OUTBOX_WARN_BYTES;
+        outboxAlertEl.classList.toggle('show', showAlert);
+        const alertTextEl = $('#sg-outbox-alert-text');
+        if (alertTextEl) {
+          alertTextEl.textContent =
+            outboxBytes >= OUTBOX_LIMIT_BYTES
+              ? `Outbox reached 4 KB cap (${outboxBytes}/${OUTBOX_LIMIT_BYTES} B) — compact now so firmware keeps recording new sessions.`
+              : `Outbox near 4 KB cap (${outboxBytes}/${OUTBOX_LIMIT_BYTES} B) — compact soon so firmware does not drop new reading events.`;
+        }
+      }
+      const tabsEl = $('#sg-filter-tabs');
       if (tabsEl) {
         const counts = {
           all: rows.length,
@@ -5788,12 +6458,12 @@
           btn.disabled = shouldDisable;
         }
       };
-      const syncAllBtn = container.querySelector('#sg-sync-all');
+      const syncAllBtn = $('#sg-sync-all');
       if (syncAllBtn) {
         syncAllBtn.textContent = pendingCount > 0 ? `Sync All (${pendingCount})` : 'Sync All';
         setBtnDisabled(syncAllBtn, pendingCount === 0);
       }
-      const syncDatesBtn = container.querySelector('#sg-sync-dates');
+      const syncDatesBtn = $('#sg-sync-dates');
       if (syncDatesBtn) {
         syncDatesBtn.textContent = pendingDatesCount > 0 ? `Sync Dates (${pendingDatesCount})` : 'Sync Dates';
         setBtnDisabled(syncDatesBtn, pendingDatesCount === 0);
@@ -5810,10 +6480,10 @@
       const fallbackDate = formatHumanDate(row.lastReadTs);
       const dateRange = formatHumanDateRange(row.startDate, row.lastDate, fallbackDate);
       const metaLine = [
-        row.author ? escapeHtml(row.author) : '',
-        dur ? `${escapeHtml(dur)} read` : '',
+        row.author ? esc(row.author) : '',
+        dur ? `${esc(dur)} read` : '',
         row.pagesTurned ? `${row.pagesTurned} pp` : '',
-        dateRange ? `<span class="sg-nowrap">read ${escapeHtml(dateRange)}</span>` : '',
+        dateRange ? `<span class="sg-nowrap">read ${esc(dateRange)}</span>` : '',
         !m && row.staged ? 'Added from SD · link to Mark Read or pre-link' : ''
       ]
         .filter(Boolean)
@@ -5825,6 +6495,10 @@
       if (m) {
         if (m.status === 'read') {
           pill = '<span class="sg-pill sg-pill-done">Read</span>';
+        } else if (m.status === 'paused') {
+          pill = '<span class="sg-pill sg-pill-muted">Paused</span>';
+        } else if (m.status === 'did-not-finish') {
+          pill = '<span class="sg-pill sg-pill-muted">DNF</span>';
         } else if (row.devicePercent !== null && row.devicePercent === 100) {
           pill = '<span class="sg-pill sg-pill-ready">100% — Ready</span>';
         } else if (row.devicePercent !== null && row.devicePercent === m.lastSyncedPercent && isRowNeedsSync(row)) {
@@ -5833,42 +6507,69 @@
           pill = '<span class="sg-pill sg-pill-done">Up to date</span>';
         } else if (row.devicePercent !== null) {
           pill = '<span class="sg-pill sg-pill-pending">Needs sync</span>';
+        } else if (m.status === 'to-read') {
+          pill = '<span class="sg-pill sg-pill-muted">To Read</span>';
         } else {
           pill = '<span class="sg-pill sg-pill-muted">Linked</span>';
         }
       }
+      const folderHint = getSdFolderStatusHint(row.sdPath);
       const datesPill =
         m && isRowNeedsDateSync(row)
           ? '<span class="sg-pill sg-pill-dates" title="Device start/finish dates not yet pushed to StoryGraph">Dates unsynced</span>'
           : '';
+      const statusExtraPills =
+        (m && m.status === 'rereading' ? '<span class="sg-pill sg-pill-dates">Rereading</span>' : '') +
+        (m && (folderHint === 'paused' || folderHint === 'did-not-finish') && m.status !== folderHint
+          ? `<span class="sg-pill sg-pill-dates" title="Book is inside /${folderHint === 'paused' ? 'Paused' : 'DNF'}/ on SD card">In /${folderHint === 'paused' ? 'Paused' : 'DNF'}/</span>`
+          : '');
 
       let actionsHtml = '';
       if (m) {
+        const isOpen = activeLinkKey === row.key;
         const needsAction = isRowNeedsSync(row) || (row.devicePercent === 100 && m.status !== 'read');
-        const syncClass = needsAction ? 'sg-btn sg-btn-sm sg-btn-primary' : 'sg-btn sg-btn-sm';
+        const syncCls = needsAction ? 'sg-btn-sm sg-btn-primary' : 'sg-btn-sm';
         const syncLabel = needsAction ? 'Sync Now' : 'Re-sync';
         const syncTitle = needsAction
           ? 'Push current device progress to StoryGraph'
           : 'Re-check status &amp; sync dates on StoryGraph';
+        const k = esc(row.key);
         const markReadBtn =
           m.status === 'read'
             ? ''
-            : `<button type="button" class="sg-btn sg-btn-sm" data-act="mark-read" data-key="${escapeHtml(row.key)}" title="Mark this book Read (100%) on StoryGraph">Mark Read</button>`;
+            : sgBtn('sg-btn-sm', `data-act="mark-read" data-key="${k}" title="Mark this book Read (100%) on StoryGraph"`, 'Mark Read');
+        let shelfBtns = '';
+        if (m.status === 'read') {
+          shelfBtns = sgBtn('sg-btn-sm', `data-act="start-reread" data-key="${k}" title="Start a reread on StoryGraph"`, 'Start Reread');
+        } else if (m.status === 'paused' || m.status === 'did-not-finish') {
+          shelfBtns = sgBtn('sg-btn-sm', `data-act="resume-reading" data-key="${k}" title="Resume reading on StoryGraph"`, 'Resume');
+        } else {
+          const pauseCls = folderHint === 'paused' ? 'sg-btn-sm sg-btn-primary' : 'sg-btn-sm sg-btn-ghost';
+          const dnfCls = folderHint === 'did-not-finish' ? 'sg-btn-sm sg-btn-primary' : 'sg-btn-sm sg-btn-ghost';
+          shelfBtns =
+            sgBtn(pauseCls, `data-act="mark-paused" data-key="${k}" title="Mark as Paused on StoryGraph"`, 'Pause') +
+            sgBtn(dnfCls, `data-act="mark-dnf" data-key="${k}" title="Mark as Did Not Finish (DNF) on StoryGraph"`, 'DNF');
+        }
         actionsHtml =
-          `<button type="button" class="${syncClass}" data-act="sync" data-key="${escapeHtml(row.key)}" title="${syncTitle}" ${row.devicePercent === null ? 'disabled' : ''}>${syncLabel}</button>` +
+          sgBtn(syncCls, `data-act="sync" data-key="${k}" title="${syncTitle}"${row.devicePercent === null ? ' disabled' : ''}`, syncLabel) +
           markReadBtn +
-          `<button type="button" class="sg-btn sg-btn-sm sg-btn-ghost sg-btn-danger" data-act="unlink" data-key="${escapeHtml(row.key)}" title="Unlink from StoryGraph">Unlink</button>`;
+          shelfBtns +
+          sgBtn('sg-btn-sm sg-btn-ghost', `data-act="pull-status" data-key="${k}" title="Pull current shelf status, progress, and dates from StoryGraph"`, 'Pull') +
+          sgBtn('sg-btn-sm sg-btn-ghost', `data-act="toggle-link" data-key="${k}" title="Switch to a different StoryGraph edition without unlinking"`, isOpen ? 'Close Linker' : 'Change Edition') +
+          sgBtn('sg-btn-sm sg-btn-ghost sg-btn-danger', `data-act="unlink" data-key="${k}" title="Unlink from StoryGraph"`, 'Unlink');
       } else {
         const isOpen = activeLinkKey === row.key;
+        const k = esc(row.key);
         actionsHtml =
-          `<button type="button" class="sg-btn sg-btn-sm sg-btn-primary" data-act="toggle-link" data-key="${escapeHtml(row.key)}">${isOpen ? 'Close Linker' : 'Link Book'}</button>` +
+          sgBtn('sg-btn-sm sg-btn-primary', `data-act="toggle-link" data-key="${k}"`, isOpen ? 'Close Linker' : 'Link Book') +
           (row.staged
-            ? `<button type="button" class="sg-btn sg-btn-sm sg-btn-ghost" data-act="remove-staged" data-key="${escapeHtml(row.key)}">Remove</button>`
-            : `<button type="button" class="sg-btn sg-btn-sm sg-btn-ghost" data-act="ignore-book" data-key="${escapeHtml(row.key)}" title="Hide this book from the list (can be restored under Tools &amp; Preferences)">Ignore</button>`);
+            ? sgBtn('sg-btn-sm sg-btn-ghost', `data-act="remove-staged" data-key="${k}"`, 'Remove')
+            : sgBtn('sg-btn-sm sg-btn-ghost', `data-act="ignore-book" data-key="${k}" title="Hide this book from the list (can be restored under Tools &amp; Preferences)"`, 'Ignore'));
       }
 
       let linkerHtml = '';
-      if (!m && activeLinkKey === row.key) {
+      if (activeLinkKey === row.key) {
+        const isChanging = Boolean(m);
         const defaultQuery = [row.title, row.author].filter(Boolean).join(' ');
         const queryValue = searchQueryByKey[row.key] != null ? searchQueryByKey[row.key] : defaultQuery;
         const isSearching = searchingKey === row.key;
@@ -5878,8 +6579,10 @@
           ? '<div class="sg-subsec"><strong>Quick link from Current Reads:</strong><div class="sg-chip-list">' +
             currentReads
               .map(
-                (cr) =>
-                  `<button type="button" class="sg-btn sg-btn-sm" data-act="pick-cr" data-key="${escapeHtml(row.key)}" data-bookid="${escapeHtml(cr.bookId)}">${escapeHtml(cr.title)}${cr.author ? ' — ' + escapeHtml(cr.author) : ''}</button>`
+                (cr) => {
+                  const isCurrent = isChanging && cr.bookId === m.bookId;
+                  return sgBtn('sg-btn-sm', `data-act="pick-cr" data-key="${esc(row.key)}" data-bookid="${esc(cr.bookId)}"${isCurrent ? ' disabled' : ''}`, `${esc(cr.title)}${cr.author ? ' — ' + esc(cr.author) : ''}${isCurrent ? ' (Current)' : ''}`);
+                }
               )
               .join('') +
             '</div></div>'
@@ -5893,11 +6596,15 @@
           resHtml =
             `<div class="sg-results${resultsEnterKey === row.key ? ' sg-enter' : ''}">` +
             results
-              .map(
-                (r) =>
-                  `<div class="sg-res-row"><div><strong>${escapeHtml(r.title)}</strong> <span class="sg-muted">by ${escapeHtml(r.author)}${r.pages ? ' · ' + r.pages + ' pp' : ''}${r.format ? ' · ' + escapeHtml(r.format) : ''}</span></div>` +
-                  `<button type="button" class="sg-btn sg-btn-sm sg-btn-primary" data-act="pick-res" data-key="${escapeHtml(row.key)}" data-bookid="${escapeHtml(r.bookId)}">Link</button></div>`
-              )
+              .map((r) => {
+                const isCurrent = isChanging && r.bookId === m.bookId;
+                const btnLabel = isCurrent ? 'Current' : isChanging ? 'Switch' : 'Link';
+                return (
+                  `<div class="sg-res-row"><div><strong>${esc(r.title)}</strong> <span class="sg-muted">by ${esc(r.author)}${r.pages ? ' · ' + r.pages + ' pp' : ''}${r.format ? ' · ' + esc(r.format) : ''}</span></div>` +
+                  sgBtn('sg-btn-sm sg-btn-primary', `data-act="pick-res" data-key="${esc(row.key)}" data-bookid="${esc(r.bookId)}"${isCurrent ? ' disabled' : ''}`, btnLabel) +
+                  `</div>`
+                );
+              })
               .join('') +
             '</div>';
         } else if (hasSearched) {
@@ -5905,29 +6612,34 @@
             `<div class="sg-muted${resultsEnterKey === row.key ? ' sg-enter' : ''}">No matching editions found. Try a shorter title, or paste a StoryGraph book URL below.</div>`;
         }
 
+        const linkerHeadHtml = isChanging
+          ? `<span>Change edition for <strong>${esc(row.title)}</strong> <span class="sg-muted">(current: ${esc(m.bookId)}${m.pageCount ? ' · ' + m.pageCount + ' pp' : ''})</span></span>`
+          : `<span>Link edition for <strong>${esc(row.title)}</strong></span>`;
+        const directBtnLabel = isChanging ? 'Switch ID' : 'Link ID';
+
         linkerHtml =
           `<div class="sg-linker${linkerEnterKey === row.key ? ' sg-enter' : ''}">` +
-            `<div class="sg-linker-head"><span>Link edition for <strong>${escapeHtml(row.title)}</strong></span></div>` +
+            `<div class="sg-linker-head">${linkerHeadHtml}</div>` +
             crHtml +
             `<div class="sg-subsec">` +
               `<div class="sg-row">` +
-                `<input type="text" class="sg-input" data-role="search-q" data-key="${escapeHtml(row.key)}" value="${escapeHtml(queryValue)}" placeholder="Search title / author..." />` +
-                `<button type="button" class="sg-btn sg-btn-primary" data-act="search" data-key="${escapeHtml(row.key)}">${isSearching ? 'Searching…' : 'Search'}</button>` +
+                `<input type="text" class="sg-input" data-role="search-q" data-key="${esc(row.key)}" value="${esc(queryValue)}" placeholder="Search title / author..." />` +
+                sgBtn('sg-btn-primary', `data-act="search" data-key="${esc(row.key)}"`, isSearching ? 'Searching…' : 'Search') +
               `</div>` +
-              `<label class="sg-muted"><input type="checkbox" data-role="include-audio" data-key="${escapeHtml(row.key)}"${includeAudioByKey[row.key] ? ' checked' : ''} /> Include audiobooks</label>` +
+              `<label class="sg-muted"><input type="checkbox" data-role="include-audio" data-key="${esc(row.key)}"${includeAudioByKey[row.key] ? ' checked' : ''} /> Include audiobooks</label>` +
               resHtml +
             `</div>` +
             `<div class="sg-subsec sg-row">` +
-              `<input type="text" class="sg-input" data-role="direct-id" data-key="${escapeHtml(row.key)}" placeholder="Or paste StoryGraph URL / book ID" />` +
-              `<button type="button" class="sg-btn" data-act="link-direct" data-key="${escapeHtml(row.key)}">Link ID</button>` +
+              `<input type="text" class="sg-input" data-role="direct-id" data-key="${esc(row.key)}" placeholder="Or paste StoryGraph URL / book ID" />` +
+              sgBtn('', `data-act="link-direct" data-key="${esc(row.key)}"`, directBtnLabel) +
             `</div>` +
           `</div>`;
       }
 
       const titleHtml =
         m && m.bookId
-          ? `<a class="sg-book-link" href="${BASE_URL}/books/${encodeURIComponent(m.bookId)}" target="_blank" rel="noopener noreferrer" title="Open on The StoryGraph (${escapeHtml(row.sdPath)})">${escapeHtml(row.title)}<span class="sg-ext" aria-hidden="true">↗</span></a>`
-          : `<span class="sg-book-name" title="${escapeHtml(row.sdPath)}">${escapeHtml(row.title)}</span>`;
+          ? `<a class="sg-book-link" href="${BASE_URL}/books/${enc(m.bookId)}" target="_blank" rel="noopener noreferrer" title="Open on The StoryGraph (${esc(row.sdPath)})">${esc(row.title)}<span class="sg-ext" aria-hidden="true">↗</span></a>`
+          : `<span class="sg-book-name" title="${esc(row.sdPath)}">${esc(row.title)}</span>`;
 
       let pctLabel = '';
       if (row.devicePercent !== null) {
@@ -5941,7 +6653,7 @@
           pctLabel = `<strong>${row.devicePercent}%</strong> <span class="sg-muted">· Not synced</span>`;
         }
       } else if (m) {
-        pctLabel = `<span class="sg-muted">Synced ${escapeHtml(syncedPct)}</span>`;
+        pctLabel = `<span class="sg-muted">Synced ${esc(syncedPct)}</span>`;
       }
 
       let barHtml = '';
@@ -5963,7 +6675,7 @@
             ? `On device: ${devPct}% · On StoryGraph: ${hasSynced ? m.lastSyncedPercent + '%' : 'not synced yet'}`
             : `On device: ${devPct}% · Synced to StoryGraph`;
         barHtml =
-          `<div class="sg-progress" title="${escapeHtml(barTip)}" aria-hidden="true">` +
+          `<div class="sg-progress" title="${esc(barTip)}" aria-hidden="true">` +
             `<div class="sg-progress-fill${fillCls}" data-w="${devPct}" style="width:${startDev}%"></div>` +
             (m ? `<div class="sg-progress-synced${syncedCls}" data-w="${syncedBarPct}" style="width:${startSynced}%"></div>` : '') +
           `</div>`;
@@ -5982,10 +6694,12 @@
       const histItems = getBookDisplayHistorySessions(historyData, row);
       let historyHtml = '';
       if (histItems.length > 0) {
+        const activeHistSessions = realHistSessions.filter((s) => s.syncStatus !== 'skipped');
+        const skippedHistCount = realHistSessions.length - activeHistSessions.length;
         const unsyncedHistCount = getUnsyncedJournalSessions(historyData, row).length;
         const reconcileCount = realHistSessions.filter((s) => s.syncStatus === 'needs_reconciliation').length;
         const isSyntheticOnly = histItems.every((d) => d.synthetic);
-        const totalDurSec = realHistSessions.reduce((sum, s) => sum + (s.durationSeconds || 0), 0);
+        const totalDurSec = activeHistSessions.reduce((sum, s) => sum + (s.durationSeconds || 0), 0);
         const totalDurLabel = formatDurationLabel(totalDurSec);
         const rowsHtml = histItems
           .slice()
@@ -6018,8 +6732,8 @@
                   ? ` (+${d.endPercent - d.startPercent}%)`
                   : '';
               const progDisplay = hasTransition
-                ? `${escapeHtml(String(d.startPercent))}% → <strong>${escapeHtml(pctStr)}</strong>${escapeHtml(estPages)}${escapeHtml(deltaPct)}`
-                : `<strong>${escapeHtml(pctStr)}</strong>${escapeHtml(estPages)}${escapeHtml(deltaPct)}`;
+                ? `${esc(String(d.startPercent))}% → <strong>${esc(pctStr)}</strong>${esc(estPages)}${esc(deltaPct)}`
+                : `<strong>${esc(pctStr)}</strong>${esc(estPages)}${esc(deltaPct)}`;
               const dayDurRaw = formatDurationLabel(d.durationSeconds);
               const dayDur = (d.isSummary || d.recordType === 'legacy_daily_summary') && dayDurRaw ? `${dayDurRaw} total` : dayDurRaw;
               let recordLabel = '';
@@ -6043,61 +6757,135 @@
                       .join(', ')
                   : '';
               let stText = '';
-              if (d.syncStatus === 'needs_reconciliation') {
+              if (!d.synthetic && d.syncStatus === 'skipped') {
+                const sid = esc(d.sessionId);
+                const k = esc(row.key);
+                stText =
+                  `<span class="sg-muted">Skipped</span> ` +
+                  sgBtn('sg-btn-sm sg-btn-ghost', `data-act="unskip-session" data-key="${k}" data-sid="${sid}" title="Restore this session so it will be included in StoryGraph sync"`, 'Restore');
+              } else if (d.syncStatus === 'needs_reconciliation') {
                 stText = '<span class="sg-err">Needs reconciliation</span>';
                 if (m) {
-                  const sid = escapeHtml(d.sessionId);
-                  const k = escapeHtml(row.key);
+                  const sid = esc(d.sessionId);
+                  const k = esc(row.key);
                   stText +=
-                    ` <button type="button" class="sg-btn sg-btn-sm" data-act="recon-mark" data-key="${k}" data-sid="${sid}" title="The entry is already on StoryGraph: mark this session synced without posting again">Mark Synced</button>` +
-                    `<button type="button" class="sg-btn sg-btn-sm sg-btn-ghost" data-act="recon-retry" data-key="${k}" data-sid="${sid}" title="The entry is missing on StoryGraph: re-queue this session so the next sync posts it">Retry</button>`;
+                    ' ' +
+                    sgBtn('sg-btn-sm', `data-act="recon-mark" data-key="${k}" data-sid="${sid}" title="The entry is already on StoryGraph: mark this session synced without posting again"`, 'Mark Synced') +
+                    sgBtn('sg-btn-sm sg-btn-ghost', `data-act="recon-retry" data-key="${k}" data-sid="${sid}" title="The entry is missing on StoryGraph: re-queue this session so the next sync posts it"`, 'Retry') +
+                    sgBtn('sg-btn-sm sg-btn-ghost', `data-act="skip-session" data-key="${k}" data-sid="${sid}" title="Skip this accidental session so it will not post to StoryGraph"`, 'Skip');
                 }
-              } else if (m) {
-                if (d.synthetic) {
-                  if (m.status === 'read' && d.endPercent === 100) {
-                    stText = '<span class="sg-ok">Finished</span>';
-                  } else if (d.syncedToJournal) {
-                    stText = '<span class="sg-ok">Synced</span>';
-                  } else if (d.endPercent !== null && d.endPercent > 0) {
-                    stText = '<span class="sg-muted">Pending</span>';
-                  }
-                } else if (d.syncedToJournal || d.syncStatus === 'synced') {
-                  stText = '<span class="sg-ok">Journaled</span>';
-                } else if (d.recordType === 'reading_session' || (d.endPercent !== null && d.endPercent > 0)) {
+              } else if (!d.synthetic && (d.syncedToJournal || d.syncStatus === 'synced')) {
+                if (m) stText = '<span class="sg-ok">Journaled</span>';
+              } else if (
+                !d.synthetic &&
+                d.syncStatus !== 'in_flight' &&
+                (d.recordType === 'reading_session' || (d.endPercent !== null && d.endPercent > 0))
+              ) {
+                const sid = esc(d.sessionId);
+                const k = esc(row.key);
+                const skipBtn = sgBtn('sg-btn-sm sg-btn-ghost', `data-act="skip-session" data-key="${k}" data-sid="${sid}" title="Skip this accidental session so it will not post to StoryGraph"`, 'Skip');
+                stText = m ? `<span class="sg-muted">Pending</span> ${skipBtn}` : skipBtn;
+              } else if (m && d.synthetic) {
+                if (m.status === 'read' && d.endPercent === 100) {
+                  stText = '<span class="sg-ok">Finished</span>';
+                } else if (d.syncedToJournal) {
+                  stText = '<span class="sg-ok">Synced</span>';
+                } else if (d.endPercent !== null && d.endPercent > 0) {
                   stText = '<span class="sg-muted">Pending</span>';
                 }
               }
+              const quoteCountBadge =
+                !d.synthetic && Array.isArray(d.quotes) && d.quotes.length > 0
+                  ? ` · <span class="sg-pill sg-pill-muted">${d.quotes.length} quote${d.quotes.length === 1 ? '' : 's'}</span>`
+                  : '';
               metaText = [
                 recordLabel,
-                dayDur ? `<strong>${escapeHtml(dayDur)}</strong>` : '',
+                dayDur ? `<strong>${esc(dayDur)}</strong>` : '',
                 progDisplay,
-                sessStr ? escapeHtml(sessStr) : '',
+                sessStr ? esc(sessStr) : '',
                 stText
               ]
                 .filter(Boolean)
-                .join(' · ');
+                .join(' · ') + quoteCountBadge;
             }
+            const rowSkippedCls = !d.synthetic && d.syncStatus === 'skipped' ? ' sg-history-skipped' : '';
             return (
-              `<div class="sg-history-row">` +
-                `<span class="sg-history-date">${escapeHtml(dateHeader)}</span>` +
+              `<div class="sg-history-row${rowSkippedCls}">` +
+                `<span class="sg-history-date">${esc(dateHeader)}</span>` +
                 `<span class="sg-history-meta">${metaText}</span>` +
               `</div>`
             );
           })
           .join('');
+        const matchedQuotes = m && Array.isArray(clippingsCache) ? matchClippingsForBook(clippingsCache, row) : [];
+        const matchedCountLabel = Array.isArray(clippingsCache) && matchedQuotes.length > 0 ? ` (${matchedQuotes.length})` : '';
+        const quotesBtnHtml = m
+          ? `<button type="button" class="sg-btn sg-btn-sm sg-btn-ghost" data-act="toggle-quotes" data-key="${esc(row.key)}" title="Attach highlights from /My Clippings.txt to journal notes">${activeQuotesKey === row.key ? 'Hide Quotes' : 'Quotes'}${matchedCountLabel}</button>`
+          : '';
+        let quotesBoxHtml = '';
+        if (m && activeQuotesKey === row.key) {
+          if (clippingsError) {
+            quotesBoxHtml = `<div class="sg-quotes-box sg-muted">${esc(clippingsError)}</div>`;
+          } else if (matchedQuotes.length === 0) {
+            quotesBoxHtml = `<div class="sg-quotes-box sg-muted">No highlights found for "${esc(row.title)}" in /My Clippings.txt.</div>`;
+          } else {
+            const pendingQuoteSessions = realHistSessions.filter(
+              (s) =>
+                !s.syncedToJournal &&
+                s.syncStatus !== 'synced' &&
+                s.syncStatus !== 'skipped' &&
+                (s.recordType === 'reading_session' || (s.endPercent !== null && s.endPercent > 0))
+            );
+            const selectedSid =
+              quoteTargetSidByKey[row.key] && pendingQuoteSessions.some((s) => s.sessionId === quoteTargetSidByKey[row.key])
+                ? quoteTargetSidByKey[row.key]
+                : (pendingQuoteSessions[pendingQuoteSessions.length - 1] || {}).sessionId || '';
+            if (selectedSid) quoteTargetSidByKey[row.key] = selectedSid;
+            const selectedSess = pendingQuoteSessions.find((s) => s.sessionId === selectedSid) || null;
+            const targetSelectHtml =
+              pendingQuoteSessions.length > 0
+                ? `<div class="sg-row" style="margin-bottom:6px"><span class="sg-muted">Attach to:</span><select class="sg-select" data-role="quote-target-sid" data-key="${esc(row.key)}">` +
+                  pendingQuoteSessions
+                    .map(
+                      (s) =>
+                        `<option value="${esc(s.sessionId)}"${s.sessionId === selectedSid ? ' selected' : ''}>${esc(formatHumanDate(s.date))}${s.sessionNumber ? ' · Session ' + s.sessionNumber : ''}${s.endPercent !== null && s.endPercent !== undefined ? ' (' + s.endPercent + '%)' : ''}</option>`
+                    )
+                    .join('') +
+                  `</select></div>`
+                : `<div class="sg-muted" style="margin-bottom:6px">No pending sessions — click <strong>Post</strong> to add a highlight directly to your StoryGraph journal.</div>`;
+            const quoteRowsHtml = matchedQuotes
+              .map((c) => {
+                const isAttached = Boolean(selectedSess && Array.isArray(selectedSess.quotes) && selectedSess.quotes.includes(c.text));
+                const metaParts = [c.date ? formatHumanDate(c.date) : '', c.page ? `p. ${c.page}` : ''].filter(Boolean).join(' · ');
+                const preview = c.text.length > 180 ? c.text.slice(0, 177) + '…' : c.text;
+                const attachBtn = selectedSess
+                  ? sgBtn(isAttached ? 'sg-btn-sm sg-btn-primary' : 'sg-btn-sm', `data-act="toggle-quote" data-key="${esc(row.key)}" data-cid="${esc(c.clipId)}"`, isAttached ? 'Attached ✓' : 'Attach')
+                  : '';
+                const postBtn = sgBtn('sg-btn-sm sg-btn-ghost', `data-act="post-quote" data-key="${esc(row.key)}" data-cid="${esc(c.clipId)}" title="Post this highlight directly to StoryGraph Reading Journal"`, 'Post');
+                return (
+                  `<div class="sg-quote-row">` +
+                    `<div class="sg-quote-text">${metaParts ? `<div class="sg-muted">${esc(metaParts)}</div>` : ''}“${esc(preview.replace(/^[“"]+|[”"]+$/g, ''))}”</div>` +
+                    `<div class="sg-row" style="flex-shrink:0">${attachBtn}${postBtn}</div>` +
+                  `</div>`
+                );
+              })
+              .join('');
+            quotesBoxHtml = `<div class="sg-quotes-box">${targetSelectHtml}${quoteRowsHtml}</div>`;
+          }
+        }
         const journalLinkHtml = m
-          ? `<a class="sg-journal-link" href="${BASE_URL}/journal?book_id=${encodeURIComponent(m.bookId)}" target="_blank" rel="noopener noreferrer" title="Open this book's Reading Journal on StoryGraph">Open Journal<span class="sg-ext" aria-hidden="true">↗</span></a>`
+          ? `<a class="sg-journal-link" href="${BASE_URL}/journal?book_id=${enc(m.bookId)}" target="_blank" rel="noopener noreferrer" title="Open this book's Reading Journal on StoryGraph">Open Journal<span class="sg-ext" aria-hidden="true">↗</span></a>`
           : '';
         const cleanJournalBtnHtml = m
-          ? `<button type="button" class="sg-btn sg-btn-sm sg-btn-ghost" data-act="clean-journal" data-key="${escapeHtml(row.key)}" title="Scan and clean stray 0% or duplicate 100% entries in this book's StoryGraph journal">Clean Journal</button>`
+          ? sgBtn('sg-btn-sm sg-btn-ghost', `data-act="clean-journal" data-key="${esc(row.key)}" title="Scan and clean stray 0% or duplicate 100% entries in this book's StoryGraph journal"`, 'Clean Journal')
           : '';
         const syncJournalBtnHtml =
           m && unsyncedHistCount > 0
-            ? `<button type="button" class="sg-btn sg-btn-sm" data-act="sync-journal" data-key="${escapeHtml(row.key)}" title="Post unsynced reading sessions to StoryGraph Reading Journal">Sync Journal (${unsyncedHistCount})</button>`
+            ? sgBtn('sg-btn-sm', `data-act="sync-journal" data-key="${esc(row.key)}" title="Post unsynced reading sessions to StoryGraph Reading Journal"`, `Sync Journal (${unsyncedHistCount})`)
             : '';
         const histBtnHtml =
-          journalLinkHtml || cleanJournalBtnHtml || syncJournalBtnHtml
-            ? `<div class="sg-history-foot">${journalLinkHtml}<div class="sg-row">${cleanJournalBtnHtml}${syncJournalBtnHtml}</div></div>`
+          journalLinkHtml || quotesBtnHtml || cleanJournalBtnHtml || syncJournalBtnHtml
+            ? `<div class="sg-history-foot">${journalLinkHtml}<div class="sg-row">${quotesBtnHtml}${cleanJournalBtnHtml}${syncJournalBtnHtml}</div></div>`
             : '';
         const unsyncedBadge =
           reconcileCount > 0
@@ -6105,8 +6893,10 @@
             : m && unsyncedHistCount > 0
               ? `<span class="sg-pill sg-pill-pending">${unsyncedHistCount} unsynced</span>`
               : '';
-        const dayCount = isSyntheticOnly ? histItems.length : realHistDays.length;
-        const totalSessCount = realHistSessions.reduce(
+        const dayCount = isSyntheticOnly
+          ? histItems.length
+          : realHistDays.length || new Set(realHistSessions.map((s) => s.date)).size;
+        const totalSessCount = activeHistSessions.reduce(
           (sum, s) =>
             sum +
             (s.recordType === 'reading_session'
@@ -6117,29 +6907,30 @@
           0
         );
         const durWord = totalDurSec > 0 && (row.durationSeconds || 0) > totalDurSec + 30 ? 'logged' : 'total';
+        const skippedNote = skippedHistCount > 0 ? ` · ${skippedHistCount} skipped` : '';
         const sessSummary = isSyntheticOnly
           ? row.sessions > 0
             ? ` · ${row.sessions} session${row.sessions === 1 ? '' : 's'}`
             : ''
-          : totalSessCount > 0
-            ? ` · ${totalSessCount} session${totalSessCount === 1 ? '' : 's'}${totalDurLabel ? ' · ' + totalDurLabel + ' ' + durWord : ''}`
-            : totalDurLabel
-              ? ` · ${totalDurLabel} ${durWord}`
-              : '';
+          : (totalSessCount > 0
+              ? ` · ${totalSessCount} session${totalSessCount === 1 ? '' : 's'}${totalDurLabel ? ' · ' + totalDurLabel + ' ' + durWord : ''}`
+              : totalDurLabel
+                ? ` · ${totalDurLabel} ${durWord}`
+                : '') + skippedNote;
         historyHtml =
-          `<details class="sg-history" data-history-key="${escapeHtml(row.key)}"${historyOpenByKey[row.key] ? ' open' : ''}>` +
-            `<summary class="sg-history-sum"><span class="sg-history-label">Reading history · ${dayCount} day${dayCount === 1 ? '' : 's'}${escapeHtml(sessSummary)}</span>${unsyncedBadge}</summary>` +
-            `<div class="sg-history-list">${rowsHtml}${histBtnHtml}</div>` +
+          `<details class="sg-history" data-history-key="${esc(row.key)}"${historyOpenByKey[row.key] ? ' open' : ''}>` +
+            `<summary class="sg-history-sum"><span class="sg-history-label">Reading history · ${dayCount} day${dayCount === 1 ? '' : 's'}${esc(sessSummary)}</span>${unsyncedBadge}</summary>` +
+            `<div class="sg-history-list">${rowsHtml}${histBtnHtml}${quotesBoxHtml}</div>` +
           `</details>`;
       }
 
       return (
-        `<div class="sg-book${!m && activeLinkKey === row.key ? ' sg-linking' : ''}${flashKey === row.key ? ' sg-flash' : ''}" data-book-key="${escapeHtml(row.key)}">` +
+        `<div class="sg-book${activeLinkKey === row.key ? ' sg-linking' : ''}${flashKey === row.key ? ' sg-flash' : ''}" data-book-key="${esc(row.key)}">` +
           `<div class="sg-book-head">` +
-            `<div class="sg-book-title-wrap">${titleHtml} ${pill}${datesPill ? ' ' + datesPill : ''}</div>` +
+            `<div class="sg-book-title-wrap">${titleHtml} ${pill}${datesPill ? ' ' + datesPill : ''}${statusExtraPills ? ' ' + statusExtraPills : ''}</div>` +
             `<div class="sg-book-actions">${actionsHtml}</div>` +
           `</div>` +
-          `<div class="sg-book-meta">${metaLine || escapeHtml(row.sdPath)}</div>` +
+          `<div class="sg-book-meta">${metaLine || esc(row.sdPath)}</div>` +
           footHtml +
           historyHtml +
           linkerHtml +
@@ -6181,7 +6972,7 @@
 
     function focusLinkerUi(key) {
       const run = () => {
-        const listEl = container.querySelector('#sg-books-list');
+        const listEl = $('#sg-books-list');
         const card = findBookCardEl(listEl, key);
         if (!card) return;
         if (typeof card.closest === 'function') {
@@ -6228,7 +7019,7 @@
 
     function renderBooks(opts = {}) {
       renderHeaderStats();
-      const listEl = container.querySelector('#sg-books-list');
+      const listEl = $('#sg-books-list');
       if (!listEl) return;
       const anchorKey = opts && opts.anchorKey ? opts.anchorKey : null;
       let prevTop = null;
@@ -6258,7 +7049,7 @@
       if (filtered.length === 0) {
         const qTrim = bookSearchQuery.trim();
         const msg = qTrim
-          ? `No books match "${escapeHtml(qTrim)}".`
+          ? `No books match "${esc(qTrim)}".`
           : 'No books in this category.';
         listEl.innerHTML = `<p class="sg-muted">${msg}</p>`;
         linkerEnterKey = null;
@@ -6350,7 +7141,7 @@
         }
       } else if (scrollToKey) {
         const runScroll = () => {
-          const curList = container.querySelector('#sg-books-list');
+          const curList = $('#sg-books-list');
           const targetEl = findBookCardEl(curList, scrollToKey);
           if (targetEl && typeof targetEl.scrollIntoView === 'function') {
             let shouldScroll = forceScroll;
@@ -6382,7 +7173,7 @@
       sdBrowserError = '';
       renderSdBrowser();
       try {
-        const res = await fetch('/api/files?path=' + encodeURIComponent(target), { cache: 'no-store' });
+        const res = await fetch('/api/files?path=' + enc(target), { cache: 'no-store' });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const data = await res.json();
         if (!Array.isArray(data)) throw new Error('Unexpected /api/files response');
@@ -6390,7 +7181,7 @@
         sdBrowserEntries = filterAndSortSdEntries(data);
         sdBrowserLoaded = true;
       } catch (err) {
-        sdBrowserError = String(err && err.message ? err.message : err);
+        sdBrowserError = errMsg(err);
         setBanner(`Could not list SD folder ${target}: ${sdBrowserError}`, 'err');
       } finally {
         sdBrowserLoading = false;
@@ -6399,7 +7190,7 @@
     }
 
     function renderSdBrowser() {
-      const badge = container.querySelector('#sg-sd-badge');
+      const badge = $('#sg-sd-badge');
       if (badge) {
         badge.textContent = sdBrowserLoading
           ? `loading ${sdBrowserPath}...`
@@ -6407,7 +7198,7 @@
             ? sdBrowserPath
             : 'expand to pick older/finished books';
       }
-      const box = container.querySelector('#sg-sd-browser');
+      const box = $('#sg-sd-browser');
       if (!box) return;
 
       const segs = sdBrowserPath === '/' ? [] : sdBrowserPath.slice(1).split('/').filter(Boolean);
@@ -6418,7 +7209,7 @@
       for (const seg of segs) {
         acc += '/' + seg;
         crumbs.push(
-          `<button type="button" class="sg-btn" data-sd-act="open-dir" data-path="${escapeHtml(acc)}">${escapeHtml(seg)}</button>`
+          `<button type="button" class="sg-btn" data-sd-act="open-dir" data-path="${esc(acc)}">${esc(seg)}</button>`
         );
       }
 
@@ -6427,16 +7218,16 @@
         `<div class="sg-sd-bar">` +
           `<div class="sg-sd-crumbs">${crumbs.join('')}</div>` +
           `<div class="sg-row">` +
-            `<button type="button" class="sg-btn" data-sd-act="open-dir" data-path="${escapeHtml(upTarget)}" ${sdBrowserPath === '/' || sdBrowserLoading ? 'disabled' : ''}>Up</button>` +
+            `<button type="button" class="sg-btn" data-sd-act="open-dir" data-path="${esc(upTarget)}" ${sdBrowserPath === '/' || sdBrowserLoading ? 'disabled' : ''}>Up</button>` +
             `<button type="button" class="sg-btn" data-sd-act="reload" ${sdBrowserLoading ? 'disabled' : ''}>Reload</button>` +
           `</div>` +
         `</div>`;
 
       let bodyHtml = '';
       if (sdBrowserLoading) {
-        bodyHtml = `<p class="sg-muted">Loading ${escapeHtml(sdBrowserPath)}...</p>`;
+        bodyHtml = `<p class="sg-muted">Loading ${esc(sdBrowserPath)}...</p>`;
       } else if (sdBrowserError) {
-        bodyHtml = `<p class="sg-err">Failed to read folder: ${escapeHtml(sdBrowserError)}</p>`;
+        bodyHtml = `<p class="sg-err">Failed to read folder: ${esc(sdBrowserError)}</p>`;
       } else if (!sdBrowserLoaded) {
         bodyHtml = `<p class="sg-muted">Expand to load folders from your SD card.</p>`;
       } else if (sdBrowserEntries.length === 0) {
@@ -6448,7 +7239,7 @@
             if (entry.isDirectory) {
               return (
                 `<div class="sg-sd-row">` +
-                  `<button type="button" class="sg-btn sg-sd-dir" data-sd-act="open-dir" data-path="${escapeHtml(fullPath)}">📁 ${escapeHtml(entry.name)}</button>` +
+                  `<button type="button" class="sg-btn sg-sd-dir" data-sd-act="open-dir" data-path="${esc(fullPath)}">📁 ${esc(entry.name)}</button>` +
                   `<span class="sg-muted">Folder</span>` +
                 `</div>`
               );
@@ -6475,15 +7266,15 @@
             if (mapped) {
               ctrlHtml = `<span class="sg-pill sg-pill-done">Linked</span>`;
             } else if (ignored) {
-              ctrlHtml = `<div class="sg-row"><span class="sg-pill sg-pill-muted">Ignored</span><button type="button" class="sg-btn sg-btn-sm" data-sd-act="unignore-book" data-path="${escapeHtml(fullPath)}">Restore</button></div>`;
+              ctrlHtml = `<div class="sg-row"><span class="sg-pill sg-pill-muted">Ignored</span><button type="button" class="sg-btn sg-btn-sm" data-sd-act="unignore-book" data-path="${esc(fullPath)}">Restore</button></div>`;
             } else if (inList) {
-              ctrlHtml = `<button type="button" class="sg-btn" data-sd-act="add-book" data-path="${escapeHtml(fullPath)}">Open Linker</button>`;
+              ctrlHtml = `<button type="button" class="sg-btn" data-sd-act="add-book" data-path="${esc(fullPath)}">Open Linker</button>`;
             } else {
-              ctrlHtml = `<button type="button" class="sg-btn sg-btn-primary" data-sd-act="add-book" data-path="${escapeHtml(fullPath)}">Add &amp; Link</button>`;
+              ctrlHtml = `<button type="button" class="sg-btn sg-btn-primary" data-sd-act="add-book" data-path="${esc(fullPath)}">Add &amp; Link</button>`;
             }
             return (
               `<div class="sg-sd-row">` +
-                `<div><strong>${escapeHtml(meta.title)}</strong>${meta.author ? ' <span class="sg-muted">by ' + escapeHtml(meta.author) + '</span>' : ''}</div>` +
+                `<div><strong>${esc(meta.title)}</strong>${meta.author ? ' <span class="sg-muted">by ' + esc(meta.author) + '</span>' : ''}</div>` +
                 ctrlHtml +
               `</div>`
             );
@@ -6512,9 +7303,9 @@
       const entries = Object.entries(ignored)
         .filter(([, entry]) => entry && typeof entry === 'object')
         .sort((a, b) => String((a[1] && a[1].title) || a[0]).localeCompare(String((b[1] && b[1].title) || b[0])));
-      const countEl = container.querySelector('#sg-ignored-count');
+      const countEl = $('#sg-ignored-count');
       if (countEl) countEl.textContent = `(${entries.length})`;
-      const listEl = container.querySelector('#sg-ignored-list');
+      const listEl = $('#sg-ignored-list');
       if (!listEl) return;
       if (entries.length === 0) {
         listEl.innerHTML =
@@ -6529,8 +7320,8 @@
           const author = entry.author || meta.author || '';
           return (
             `<div class="sg-res-row">` +
-              `<div><strong>${escapeHtml(title)}</strong>${author ? ' <span class="sg-muted">by ' + escapeHtml(author) + '</span>' : ''} <span class="sg-muted">· ${escapeHtml(sdPath)}</span></div>` +
-              `<button type="button" class="sg-btn sg-btn-sm" data-ign-act="restore" data-path="${escapeHtml(sdPath)}">Restore</button>` +
+              `<div><strong>${esc(title)}</strong>${author ? ' <span class="sg-muted">by ' + esc(author) + '</span>' : ''} <span class="sg-muted">· ${esc(sdPath)}</span></div>` +
+              `<button type="button" class="sg-btn sg-btn-sm" data-ign-act="restore" data-path="${esc(sdPath)}">Restore</button>` +
             `</div>`
           );
         })
@@ -6626,9 +7417,14 @@
       '.sg-history-label::before{content:"▸";font-size:0.85em}' +
       '.sg-history-list{display:flex;flex-direction:column;gap:5px;margin-top:7px;padding:8px 10px;border-radius:6px;background:var(--g);border:1px solid var(--b)}' +
       '.sg-history-row{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;font-size:0.82em}' +
+      '.sg-history-skipped{opacity:0.62}' +
+      '.sg-history-skipped .sg-history-date{text-decoration:line-through}' +
       '.sg-history-date{color:var(--f);font-weight:500;white-space:nowrap}' +
       '.sg-history-meta{color:var(--m)}' +
       '.sg-history-foot{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;margin-top:4px;padding-top:5px;border-top:1px solid var(--b)}' +
+      '.sg-quotes-box{display:flex;flex-direction:column;gap:6px;margin-top:6px;padding-top:6px;border-top:1px dashed var(--b)}' +
+      '.sg-quote-row{display:flex;justify-content:space-between;align-items:flex-start;gap:8px;padding:6px 8px;border:1px solid var(--b);border-radius:6px;background:var(--c);font-size:0.82em}' +
+      '.sg-quote-text{flex:1;line-height:1.4;word-break:break-word}' +
       '.sg-progress{position:relative;flex:1;height:7px;border-radius:999px;background:var(--b);overflow:hidden;max-width:260px;min-width:80px}' +
       '.sg-progress-fill,.sg-progress-synced{position:absolute;top:0;left:0;bottom:0;border-radius:999px;background:var(--a);transition:width .45s cubic-bezier(.22,1,.36,1),background-color .25s ease,opacity .25s ease}' +
       '.sg-progress-fill.sg-progress-ahead{opacity:0.35}' +
@@ -6653,6 +7449,8 @@
       '.sg-banner{padding:6px 10px;border-radius:6px;border:1px solid var(--b);background:var(--g);font-size:0.86em;transition:background-color .2s,border-color .2s}' +
       '.sg-banner.sg-ok{background:rgba(22,163,74,0.1);border-color:rgba(22,163,74,0.35)}' +
       '.sg-banner.sg-err{background:rgba(220,38,38,0.1);border-color:rgba(220,38,38,0.35)}' +
+      '.sg-outbox-alert{display:none;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:8px 12px;border-radius:8px;border:1px solid rgba(220,38,38,0.4);background:rgba(220,38,38,0.08);font-size:0.86em}' +
+      '.sg-outbox-alert.show{display:flex}' +
       '.sg-sd-bar{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;margin:10px 0}' +
       '.sg-sd-crumbs{display:flex;flex-wrap:wrap;gap:4px;align-items:center}' +
       '.sg-sd-list{display:flex;flex-direction:column;gap:6px;max-height:260px;overflow:auto}' +
@@ -6727,6 +7525,10 @@
           '</div>' +
         '</div>' +
         '<div id="sg-banner" class="sg-banner sg-muted">Ready.</div>' +
+        '<div id="sg-outbox-alert" class="sg-outbox-alert" role="alert">' +
+          '<span id="sg-outbox-alert-text" class="sg-err"></span>' +
+          '<button type="button" class="sg-btn sg-btn-sm sg-btn-primary" id="sg-quick-compact" title="Save all sessions to reading-history.json and shrink events.jsonl now">Compact Now</button>' +
+        '</div>' +
         '<div class="sg-drawers">' +
           '<details class="sg-details" id="sg-account-details">' +
             '<summary>Account Settings <span id="sg-cookie-badge" class="sg-muted" style="font-weight:400;margin-left:8px"></span></summary>' +
@@ -6778,6 +7580,8 @@
           '<details class="sg-details" id="sg-tools-details">' +
             '<summary>Tools &amp; Preferences <span id="sg-tools-badge" class="sg-muted" style="font-weight:400;margin-left:8px"></span></summary>' +
             '<div class="sg-row" style="margin-top:10px">' +
+              '<button type="button" class="sg-btn" id="sg-pull-all" title="Pull latest StoryGraph shelf status, progress, and dates for all linked books">Pull Status</button>' +
+              '<button type="button" class="sg-btn" id="sg-load-clippings" title="Load highlights from /My Clippings.txt on SD card">Load Clippings</button>' +
               '<button type="button" class="sg-btn" id="sg-clean-journals" title="Scan linked StoryGraph Reading Journals and remove bogus 0% or duplicate 100% entries">Clean Journals</button>' +
               '<button type="button" class="sg-btn" id="sg-compact" title="Shrink events.jsonl down to 1 latest snapshot per book (keeps outbox under 4 KB)">Compact Outbox</button>' +
               '<button type="button" class="sg-btn" id="sg-import-history" title="Import per-day sessions from a file or multi-line paste (CrossPoint Sync export, reading-history.json, or events.jsonl)">Import Session History</button>' +
@@ -6846,7 +7650,7 @@
         '</div>' +
       '</div>';
 
-    container.querySelector('#sg-cookie-input').addEventListener('input', (e) => {
+    $('#sg-cookie-input').addEventListener('input', (e) => {
       const raw = e && e.target ? String(e.target.value || '') : '';
       const parsed = parseCookieHeader(raw);
       saveCookieMap(parsed);
@@ -6861,36 +7665,36 @@
       sessionVerified = false;
       updateCookieBadge();
     });
-    container.querySelector('#sg-cookie-toggle').addEventListener('click', (e) => {
-      const inp = container.querySelector('#sg-cookie-input');
+    $('#sg-cookie-toggle').addEventListener('click', (e) => {
+      const inp = $('#sg-cookie-input');
       if (!inp) return;
       const show = (inp.getAttribute ? inp.getAttribute('type') : inp.type) === 'password' || inp.type === 'password';
       inp.type = show ? 'text' : 'password';
       if (typeof inp.setAttribute === 'function') inp.setAttribute('type', show ? 'text' : 'password');
       if (e && e.target) e.target.textContent = show ? 'Hide' : 'Show';
     });
-    container.querySelector('#sg-ua-input').addEventListener('input', (e) => {
+    $('#sg-ua-input').addEventListener('input', (e) => {
       userAgent = e.target.value.trim();
       lsSet(LS_UA_KEY, userAgent);
       updateCookieBadge();
     });
-    container.querySelector('#sg-auto-compact').addEventListener('change', (e) => {
+    $('#sg-auto-compact').addEventListener('change', (e) => {
       autoCompact = Boolean(e.target.checked);
       lsSet(LS_AUTO_COMPACT_KEY, autoCompact ? '1' : '0');
       persistPrefsToSd();
     });
-    container.querySelector('#sg-overwrite-lower').addEventListener('change', (e) => {
+    $('#sg-overwrite-lower').addEventListener('change', (e) => {
       overwriteLowerInBatch = Boolean(e.target.checked);
       lsSet(LS_OVERWRITE_LOWER_KEY, overwriteLowerInBatch ? '1' : '0');
       persistPrefsToSd();
     });
-    container.querySelector('#sg-journal-notes').addEventListener('change', (e) => {
+    $('#sg-journal-notes').addEventListener('change', (e) => {
       includeJournalNotes = Boolean(e.target.checked);
       lsSet(LS_JOURNAL_NOTES_KEY, includeJournalNotes ? '1' : '0');
       updateJournalNotePreview();
       persistPrefsToSd();
     });
-    const deviceLabelEl = container.querySelector('#sg-device-label');
+    const deviceLabelEl = $('#sg-device-label');
     deviceLabelEl.addEventListener('input', (e) => {
       deviceLabel = String(e.target.value || '').trim() || DEFAULT_DEVICE_LABEL;
       lsSet(LS_DEVICE_LABEL_KEY, deviceLabel);
@@ -6908,37 +7712,53 @@
       persistPrefsToSd();
     });
     deviceLabelEl.addEventListener('blur', flushPendingPrefsSave);
-    container.querySelector('#sg-clear-cfg').addEventListener('click', async () => {
+    $('#sg-clear-cfg').addEventListener('click', async () => {
       if (Object.keys(cookieMap || {}).filter((k) => Boolean(cookieMap[k])).length === 0) {
         setBanner('No stored cookies to clear.', 'muted');
         return;
       }
       if (!(await confirmAction('Clear stored StoryGraph cookies from this browser?'))) return;
       saveCookieMap({});
-      container.querySelector('#sg-cookie-input').value = '';
+      $('#sg-cookie-input').value = '';
       sessionVerified = false;
       updateCookieBadge();
       setBanner('Cleared stored StoryGraph cookies.', 'muted');
     });
-    container.querySelector('#sg-verify').addEventListener('click', verifySession);
-    container.querySelector('#sg-export-cfg').addEventListener('click', async () => {
+    $('#sg-verify').addEventListener('click', verifySession);
+    $('#sg-export-cfg').addEventListener('click', async () => {
       try {
         await exportSettingsJson();
       } catch (err) {
-        setBanner(String(err && err.message ? err.message : err), 'err');
+        setBanner(errMsg(err), 'err');
       }
     });
-    container.querySelector('#sg-import-cfg').addEventListener('click', importSettingsJson);
-    container.querySelector('#sg-settings-file').addEventListener('change', handleSettingsFileSelect);
-    container.querySelector('#sg-import-history').addEventListener('click', () => toggleSessionHistoryImportBox());
-    container.querySelector('#sg-history-file').addEventListener('change', handleSessionHistoryFileSelect);
-    container.querySelector('#sg-history-import-run').addEventListener('click', runSessionHistoryImport);
-    container.querySelector('#sg-history-import-cancel').addEventListener('click', () => toggleSessionHistoryImportBox(false));
-    container.querySelector('#sg-sync-all').addEventListener('click', syncAllPending);
-    container.querySelector('#sg-sync-dates').addEventListener('click', syncAllDates);
-    container.querySelector('#sg-clean-journals').addEventListener('click', cleanAllJournals);
-    container.querySelector('#sg-compact').addEventListener('click', compactOutbox);
-    container.querySelector('#sg-filter-tabs').addEventListener('click', (e) => {
+    $('#sg-import-cfg').addEventListener('click', importSettingsJson);
+    $('#sg-settings-file').addEventListener('change', handleSettingsFileSelect);
+    $('#sg-import-history').addEventListener('click', () => toggleSessionHistoryImportBox());
+    $('#sg-history-file').addEventListener('change', handleSessionHistoryFileSelect);
+    $('#sg-history-import-run').addEventListener('click', runSessionHistoryImport);
+    $('#sg-history-import-cancel').addEventListener('click', () => toggleSessionHistoryImportBox(false));
+    $('#sg-sync-all').addEventListener('click', syncAllPending);
+    $('#sg-sync-dates').addEventListener('click', syncAllDates);
+    $('#sg-pull-all').addEventListener('click', pullAllStatuses);
+    const loadClippingsBtn = $('#sg-load-clippings');
+    if (loadClippingsBtn) {
+      loadClippingsBtn.addEventListener('click', async () => {
+        await runExclusive('Loading /My Clippings.txt...', async () => {
+          const items = await loadMyClippings();
+          renderBooks();
+          setBanner(
+            clippingsError || `Loaded ${items.length} highlight(s) from /My Clippings.txt.`,
+            clippingsError ? 'muted' : 'ok'
+          );
+        });
+      });
+    }
+    $('#sg-clean-journals').addEventListener('click', cleanAllJournals);
+    $('#sg-compact').addEventListener('click', compactOutbox);
+    const quickCompactBtn = $('#sg-quick-compact');
+    if (quickCompactBtn) quickCompactBtn.addEventListener('click', () => compactOutbox({ skipConfirm: true }));
+    $('#sg-filter-tabs').addEventListener('click', (e) => {
       const btn = e && e.target ? e.target.closest('button[data-filter]') : null;
       if (!btn) return;
       const next = btn.getAttribute('data-filter');
@@ -6947,29 +7767,29 @@
         renderBooks();
       }
     });
-    container.querySelector('#sg-book-search').addEventListener('input', (e) => {
+    $('#sg-book-search').addEventListener('input', (e) => {
       bookSearchQuery = e && e.target ? String(e.target.value || '') : '';
       renderBooks();
     });
-    container.querySelector('#sg-book-sort').addEventListener('change', (e) => {
+    $('#sg-book-sort').addEventListener('change', (e) => {
       bookSort = (e && e.target && e.target.value) || 'smart';
       renderBooks();
     });
-    container.querySelector('#sg-refresh').addEventListener('click', async () => {
+    $('#sg-refresh').addEventListener('click', async () => {
       try {
         hideSyncProgress();
         await loadLocalState();
         renderAll();
         setBanner('Refreshed local outbox and mappings.', 'ok');
       } catch (err) {
-        setBanner(String(err && err.message ? err.message : err), 'err');
+        setBanner(errMsg(err), 'err');
       }
     });
-    const syncDismissBtn = container.querySelector('#sg-sync-dismiss');
+    const syncDismissBtn = $('#sg-sync-dismiss');
     if (syncDismissBtn) syncDismissBtn.addEventListener('click', hideSyncProgress);
-    const syncCancelBtn = container.querySelector('#sg-sync-cancel');
+    const syncCancelBtn = $('#sg-sync-cancel');
     if (syncCancelBtn) syncCancelBtn.addEventListener('click', requestBatchCancel);
-    const syncProgBox = container.querySelector('#sg-sync-progress');
+    const syncProgBox = $('#sg-sync-progress');
     if (syncProgBox) {
       syncProgBox.addEventListener('click', (e) => {
         if (e && e.target === syncProgBox && !syncProgBox.classList.contains('active')) {
@@ -6977,7 +7797,7 @@
         }
       });
     }
-    const ignoredListEl = container.querySelector('#sg-ignored-list');
+    const ignoredListEl = $('#sg-ignored-list');
     if (ignoredListEl) {
       ignoredListEl.addEventListener('click', async (e) => {
         const btn = e && e.target ? e.target.closest('button[data-ign-act]') : null;
@@ -7007,19 +7827,19 @@
             setBanner(`Restored ${count} ignored book(s).`, 'ok');
           }
         } catch (err) {
-          setBanner(String(err && err.message ? err.message : err), 'err');
+          setBanner(errMsg(err), 'err');
         }
       });
     }
 
-    container.querySelector('#sg-sd-details').addEventListener('toggle', (e) => {
-      const target = e && e.target ? e.target : container.querySelector('#sg-sd-details');
+    $('#sg-sd-details').addEventListener('toggle', (e) => {
+      const target = e && e.target ? e.target : $('#sg-sd-details');
       if (target && target.open && !sdBrowserLoaded && !sdBrowserLoading) {
         loadSdFolder(sdBrowserPath);
       }
     });
 
-    container.querySelector('#sg-sd-browser').addEventListener('click', async (e) => {
+    $('#sg-sd-browser').addEventListener('click', async (e) => {
       const btn = e && e.target ? e.target.closest('button[data-sd-act]') : null;
       if (!btn) return;
       const act = btn.getAttribute('data-sd-act');
@@ -7065,7 +7885,7 @@
         activeLinkKey = sdPath;
         if (bookSearchQuery) {
           bookSearchQuery = '';
-          const bookSearchInp = container.querySelector('#sg-book-search');
+          const bookSearchInp = $('#sg-book-search');
           if (bookSearchInp) bookSearchInp.value = '';
         }
         if (activeFilter !== 'all' && activeFilter !== 'unlinked') {
@@ -7088,14 +7908,44 @@
       try {
         if (act === 'sync') {
           await syncBook(row);
+        } else if (act === 'pull-status') {
+          await pullBookStatus(row);
         } else if (act === 'sync-journal') {
           await syncBookJournalAction(row);
         } else if (act === 'clean-journal') {
           await cleanBookJournalAction(row);
         } else if (act === 'recon-mark' || act === 'recon-retry') {
           await resolveReconciliation(row, btn && btn.getAttribute('data-sid'), act === 'recon-mark');
+        } else if (act === 'skip-session' || act === 'unskip-session') {
+          await skipSessionAction(row, btn && btn.getAttribute('data-sid'), act === 'skip-session');
         } else if (act === 'mark-read') {
           await markBookRead(row);
+        } else if (act === 'mark-paused') {
+          await setBookShelfStatus(row, 'paused');
+        } else if (act === 'mark-dnf') {
+          await setBookShelfStatus(row, 'did-not-finish');
+        } else if (act === 'start-reread') {
+          await setBookShelfStatus(row, 'rereading');
+        } else if (act === 'resume-reading') {
+          await setBookShelfStatus(row, 'currently-reading');
+        } else if (act === 'toggle-quotes') {
+          if (activeQuotesKey === key) {
+            activeQuotesKey = null;
+            renderBooks({ anchorKey: key });
+          } else {
+            if (clippingsCache === null) {
+              await runExclusive('Loading /My Clippings.txt...', async () => {
+                await loadMyClippings();
+              });
+            }
+            activeQuotesKey = key;
+            historyOpenByKey[key] = true;
+            renderBooks({ anchorKey: key });
+          }
+        } else if (act === 'toggle-quote') {
+          await toggleSessionQuoteAction(row, quoteTargetSidByKey[key], btn && btn.getAttribute('data-cid'));
+        } else if (act === 'post-quote') {
+          await postStandaloneQuoteAction(row, btn && btn.getAttribute('data-cid'));
         } else if (act === 'unlink') {
           if (await confirmAction(`Unlink "${row.title}" from StoryGraph?`)) {
             delete mapData.books[row.sdPath];
@@ -7110,7 +7960,8 @@
           activeLinkKey = opening ? key : null;
           if (opening) {
             linkerEnterKey = key;
-            sectionOpenState.unlinked = true;
+            const secKey = classifyBookRow(row);
+            sectionOpenState[secKey] = true;
             renderBooks();
             focusLinkerUi(key);
           } else {
@@ -7150,7 +8001,7 @@
             renderBooks({ anchorKey: key });
             setSyncProgress(25, `Searching StoryGraph for "${query}"...`, 'active', 'Searching');
             try {
-              const url = `${BASE_URL}/browse?search_term=${encodeURIComponent(query)}`;
+              const url = `${BASE_URL}/browse?search_term=${enc(query)}`;
               const html = await fetchStoryGraphHtml(url);
               const parsed = parseStoryGraphSearch(html, includeAudio);
               searchResultsByKey[key] = parsed.results || [];
@@ -7164,19 +8015,14 @@
               scheduleSyncAutoHide(1100);
               setBanner(`Found ${searchResultsByKey[key].length} edition(s) for "${query}".`, 'ok');
             } catch (err) {
-              setSyncProgress(
-                Math.max(25, syncProgState.real || 25),
-                String(err && err.message ? err.message : err),
-                'err',
-                'Search failed'
-              );
+              failSyncProgress(err, 25, 'Search failed');
               throw err;
             } finally {
               searchingKey = null;
               renderBooks({ anchorKey: key });
               if (activeLinkKey === key) {
                 const ensureLinkerVisible = () => {
-                  const card = findBookCardEl(container.querySelector('#sg-books-list'), key);
+                  const card = findBookCardEl($('#sg-books-list'), key);
                   const linker = card ? card.querySelector('.sg-linker') : null;
                   if (
                     linker &&
@@ -7213,11 +8059,11 @@
           await linkBook(row, { bookId: parsedId, title: row.title, author: row.author });
         }
       } catch (err) {
-        setBanner(String(err && err.message ? err.message : err), 'err');
+        setBanner(errMsg(err), 'err');
       }
     }
 
-    const booksListEl = container.querySelector('#sg-books-list');
+    const booksListEl = $('#sg-books-list');
     booksListEl.addEventListener('input', (e) => {
       const inp = e && e.target;
       const role = inp && typeof inp.getAttribute === 'function' ? inp.getAttribute('data-role') : null;
@@ -7228,9 +8074,12 @@
     booksListEl.addEventListener('change', (e) => {
       const inp = e && e.target;
       const role = inp && typeof inp.getAttribute === 'function' ? inp.getAttribute('data-role') : null;
-      if (role !== 'include-audio') return;
-      const key = inp.getAttribute('data-key');
-      if (key) includeAudioByKey[key] = Boolean(inp.checked);
+      const key = inp && typeof inp.getAttribute === 'function' ? inp.getAttribute('data-key') : null;
+      if (role === 'include-audio' && key) includeAudioByKey[key] = Boolean(inp.checked);
+      else if (role === 'quote-target-sid' && key) {
+        quoteTargetSidByKey[key] = String(inp.value || '');
+        renderBooks({ anchorKey: key });
+      }
     });
     booksListEl.addEventListener('keydown', async (e) => {
       if (!e || e.key !== 'Enter') return;
@@ -7252,7 +8101,7 @@
     await loadLocalState();
     renderAll();
     if (!cookieMap._storygraph_session) {
-      const details = container.querySelector('#sg-account-details');
+      const details = $('#sg-account-details');
       if (details) details.open = true;
     }
   });

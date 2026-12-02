@@ -26,6 +26,8 @@ jobs:
           node scripts/build.mjs
           node --check src/plugin.js
           node --check storygraph-sync.crosspoint-plugin/plugin.js
+          node --check scripts/build.mjs
+          node --check scripts/extract-release-notes.mjs
           node --check harness/server.mjs
           node harness/test.mjs
 
@@ -60,23 +62,22 @@ jobs:
           "
           ZIP_NAME="storygraph-sync-${RELEASE_TAG}.zip"
           (cd dist/pkg && zip -r "../${ZIP_NAME}" storygraph-sync)
-          cp storygraph-sync.crosspoint-plugin/* dist/
           (
             cd dist
             sha256sum "${ZIP_NAME}" > "${ZIP_NAME}.sha256"
-            sha256sum "${ZIP_NAME}" manifest.json device.json plugin.js README.md DETAILS.md > SHA256SUMS.txt
+            cat "${ZIP_NAME}.sha256"
           )
-          cat dist/SHA256SUMS.txt
+          node scripts/extract-release-notes.mjs "${RELEASE_TAG}" dist/RELEASE_NOTES.md
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ env.RELEASE_TAG }}
           name: StoryGraph Sync ${{ env.RELEASE_TAG }}
-          generate_release_notes: true
+          body_path: dist/RELEASE_NOTES.md
+          generate_release_notes: false
           draft: false
           prerelease: false
           files: |
             dist/storygraph-sync-*.zip
             dist/storygraph-sync-*.zip.sha256
-            dist/SHA256SUMS.txt

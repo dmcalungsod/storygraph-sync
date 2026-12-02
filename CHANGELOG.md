@@ -2,6 +2,20 @@
 
 All notable changes to **StoryGraph Sync for CrossPoint** are documented in this file.
 
+## [v1.0.3] - 2026-12-02
+
+### Added
+- **Skip / Restore accidental sessions:** 1-click reversible **Skip** / **Restore** (`syncStatus: 'skipped'`) on individual sittings in **Reading history** so accidental taps don't post to StoryGraph, inflate totals, or re-import on refresh.
+- **4 KB Outbox Quick-Compact (`#sg-outbox-alert`):** Dedicated alert bar with a one-click **Compact Now** button whenever `events.jsonl` reaches `3,072 B` (saving sessions to `reading-history.json` first).
+- **Change Edition without unlinking:** Switch StoryGraph editions directly from linked cards (**Change Edition** → inline search/URL linker with `Current` / `Switch` labels) while preserving all `reading-history.json` sessions.
+- **Pull Status from StoryGraph:** Per-book **Pull** button and batch **Pull Status** under **Tools & Preferences** (with safe mid-batch **Cancel**) to pull remote shelf status (`Read`, `Paused`, `DNF`, `To Read`, `Rereading`), progress, page counts, and dates back into `storygraph-map.json`.
+- **Paused, DNF, Resume & Start Reread:** Direct shelf actions on linked cards plus `/Paused/` and `/DNF/` SD folder detection (highlighting the matching action and skipping redundant confirmation prompts), and a clean **Start Reread** flow that resets progress while preserving prior reading history.
+- **Journal Quotes from `/My Clippings.txt`:** On-demand CrossInk clippings parser (handling UTF-8 BOM, `Title (Author)`, page/chapter/date metadata, bookmark filtering, and progressive prefix-retry deduplication), with inline **Quotes** controls in **Reading history** to **Attach** highlights onto pending sessions or **Post** standalone quotes directly to StoryGraph.
+
+### Changed
+- **Release workflow (`release.yml` + `scripts/extract-release-notes.mjs`):** Automatically extracts GitHub Release notes from `CHANGELOG.md` and publishes only `storygraph-sync-v*.zip` and `storygraph-sync-v*.zip.sha256` (dropping `SHA256SUMS.txt`).
+- **Compactor & internal helper cleanup (`scripts/build.mjs`, `src/plugin.js`):** Deduplicated shared helpers and added safe trailing `;}` compaction, keeping the built `plugin.js` around `252.9 KB` (~9.2 KB headroom under CrossInk's `256 KB` cap).
+
 ## [v1.0.2] - 2026-11-27
 
 ### Added

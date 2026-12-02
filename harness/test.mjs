@@ -5,6 +5,7 @@ import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
 import { createMockServer } from './server.mjs';
 import { compactSource } from '../scripts/build.mjs';
+import { extractReleaseNotes } from '../scripts/extract-release-notes.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PLUGIN_JS_PATH = path.resolve(__dirname, '..', 'storygraph-sync.crosspoint-plugin', 'plugin.js');
@@ -200,6 +201,35 @@ async function runTests() {
     const foldUnsafe = compactSource("const n = 'a' + 'b'.length;");
     assert.ok(!foldUnsafe.includes("'ab'.length"), `compactSource must NOT fold string followed by .length: ${foldUnsafe}`);
     assert.equal(new Function(foldUnsafe + ';return n;')(), 'a1');
+
+    // Release notes extractor tests
+    const sampleChangelog = [
+      '# Changelog',
+      '',
+      '## [v1.0.2] - 2026-11-27',
+      '',
+      '### Added',
+      '- Feature A',
+      '',
+      '---',
+      '',
+      '## [1.0.1] - 2026-11-24',
+      '',
+      '### Fixed',
+      '- Bug B'
+    ].join('\n');
+    assert.equal(extractReleaseNotes(sampleChangelog, 'v1.0.2'), '### Added\n- Feature A');
+    assert.equal(extractReleaseNotes(sampleChangelog, '1.0.2'), '### Added\n- Feature A');
+    assert.equal(extractReleaseNotes(sampleChangelog, 'v1.0.1'), '### Fixed\n- Bug B');
+    assert.equal(extractReleaseNotes(sampleChangelog, 'v9.9.9'), '');
+
+    // Safe trailing semicolon stripping before } while keeping for(;;){} and if(a);
+    const semiSample = 'function fs1(){return 1;} function fs2(a){if(a);if(false)for(;;);return 2;}';
+    const semiOut = compactSource(semiSample);
+    new vm.Script(semiOut);
+    assert.ok(semiOut.includes('return 1}'), `Expected trailing ; before } to strip, got: ${semiOut}`);
+    assert.ok(semiOut.includes('if(a);') && semiOut.includes('for(;;);'), `Expected control ; preserved, got: ${semiOut}`);
+    assert.deepEqual(new Function(semiOut + ';return [fs1(), fs2(true)];')(), [1, 2]);
   }
 
   let registeredPlugin = null;
@@ -1280,6 +1310,156 @@ async function runTests() {
     assert.equal(sg.isBookIgnored(ignMap, { sdPath: '/Other/Renamed.epub', documentHash: 'hash_guide_1' }), true, 'documentHash fallback matches');
     assert.equal(sg.unignoreBookInMap(ignMap, { sdPath: '/Docs/Guide.epub' }), true);
     assert.equal(sg.isBookIgnored(ignMap, { sdPath: '/Samples/Guide.epub', documentHash: 'hash_guide_1' }), false);
+
+    // 7d. Skipped session invariants & applyPulledBookState / isRowNeedsSync
+    const skipRow = {
+      sdPath: '/Books/SkipTest.epub',
+      devicePercent: 45,
+      mapping: {
+        bookId: 'book-skip-1',
+        status: 'read',
+        lastSyncedPercent: 45,
+        lastJournalCleanedAt: '2026-11-20T00:00:00.000Z',
+        lastJournalCleanedBookId: 'book-skip-1'
+      }
+    };
+    const rawSkipHist = {
+      version: 2,
+      books: {
+        '/Books/SkipTest.epub': {
+          sessions: [
+            {
+              sessionId: 's-synced',
+              recordType: 'reading_session',
+              date: '2026-11-18',
+              startPercent: 0,
+              endPercent: 45,
+              durationSeconds: 1200,
+              syncStatus: 'synced',
+              journalEntryId: 'je-1'
+            },
+            {
+              sessionId: 's-skipped',
+              recordType: 'reading_session',
+              date: '2026-11-19',
+              startPercent: 45,
+              endPercent: 60,
+              durationSeconds: 30,
+              syncStatus: 'skipped'
+            }
+          ]
+        }
+      }
+    };
+    const clonedSkip = sg.cloneHistoryData(rawSkipHist);
+    assert.equal(clonedSkip.books['/Books/SkipTest.epub'].sessions[1].syncStatus, 'skipped');
+    assert.equal(sg.getUnsyncedJournalSessions(clonedSkip, skipRow).length, 0, 'Skipped session must not be queued');
+    const skipDays = sg.getBookHistoryDays(clonedSkip, skipRow);
+    assert.equal(skipDays.length, 1, 'Skipped session day must be excluded from aggregated days');
+    assert.equal(skipDays[0].endPercent, 45);
+    assert.equal(skipDays[0].durationSeconds, 1200);
+    const remergedSkip = sg.mergeEventsIntoHistory(
+      clonedSkip,
+      JSON.stringify({ e: 'reader.session', id: 's-skipped', ts: 1795100000, vars: { book: '/Books/SkipTest.epub', percent: '0', duration_seconds: '5' } }) + '\n'
+    );
+    assert.equal(remergedSkip.history.books['/Books/SkipTest.epub'].sessions[1].syncStatus, 'skipped');
+    skipRow.mapping.lastJournalCleanedWatermark = sg.computeBookJournalWatermark(clonedSkip, skipRow);
+    assert.equal(sg.shouldSkipJournalCleanup(skipRow, clonedSkip), true, 'Read book with only synced + skipped sessions can skip cleanup');
+
+    const pullMapEntry = {
+      bookId: 'book-old',
+      status: 'currently-reading',
+      lastSyncedPercent: 20,
+      pageCount: 300,
+      trackingMode: 'percentage'
+    };
+    const pullRes1 = sg.applyPulledBookState(
+      pullMapEntry,
+      {
+        bookId: 'book-old',
+        status: 'paused',
+        lastReachedPercent: null,
+        lastReachedPages: 180,
+        bookNumOfPages: 360,
+        progressType: 'pages',
+        startedDate: '2026-11-10',
+        finishedDate: null
+      },
+      '2026-12-01T00:00:00.000Z'
+    );
+    assert.equal(pullRes1.changed, true);
+    assert.equal(pullMapEntry.status, 'paused');
+    assert.equal(pullMapEntry.lastSyncedPercent, 50);
+    assert.equal(pullMapEntry.pageCount, 360);
+    assert.equal(pullMapEntry.trackingMode, 'pages');
+    assert.equal(pullMapEntry.lastSyncedStartDate, '2026-11-10');
+    assert.equal(sg.formatStatusLabel('did-not-finish'), 'Did Not Finish');
+    assert.equal(
+      sg.isRowNeedsSync({ mapping: { bookId: 'b1', status: 'paused', lastSyncedPercent: 50 }, devicePercent: 80, unsyncedJournalCount: 1 }),
+      false,
+      'Paused books must not be queued in Sync All'
+    );
+    assert.equal(
+      sg.isRowNeedsSync({ mapping: { bookId: 'b2', status: 'did-not-finish', lastSyncedPercent: 50 }, devicePercent: 80, unsyncedJournalCount: 1 }),
+      false,
+      'DNF books must not be queued in Sync All'
+    );
+
+    // 7e. Folder status hints & My Clippings parser/matcher/quote formatter
+    assert.equal(sg.getSdFolderStatusHint('/Read/Book.epub'), 'read');
+    assert.equal(sg.getSdFolderStatusHint('/Paused/Book.epub'), 'paused');
+    assert.equal(sg.getSdFolderStatusHint('/DNF/Book.epub'), 'did-not-finish');
+    assert.equal(sg.getSdFolderStatusHint('/Did Not Finish/Book.epub'), 'did-not-finish');
+    assert.equal(sg.getSdFolderStatusHint('/Books/Book.epub'), null);
+
+    const sampleClippings = [
+      '\uFEFFThe Daily Stoic (Holiday, Ryan)',
+      '- Your Highlight on Page 1 | November 11th: Title | Added on Thursday, November 12, 2026, 11:10 AM',
+      '',
+      '“When',
+      '==========',
+      'The Daily Stoic (Holiday, Ryan)',
+      '- Your Highlight on Page 1 | November 11th: Title | Added on Thursday, November 12, 2026, 11:12 AM',
+      '',
+      '“When you are distressed, check your judgment.”',
+      '==========',
+      'The Daily Stoic (Holiday, Ryan)',
+      '- Your Bookmark on Page 2 | Added on Thursday, November 12, 2026, 11:15 AM',
+      '',
+      'Bookmark',
+      '==========',
+      'Other Book (Author)',
+      '- Your Highlight on Page 9 | Added on Friday, November 13, 2026, 09:00 AM',
+      '',
+      'Plain highlight without quotes.'
+    ].join('\n') + '\n==========\n';
+    const parsedClips = sg.parseMyClippings(sampleClippings);
+    assert.equal(parsedClips.length, 2, 'parseMyClippings must collapse prefix retries and skip bookmarks');
+    assert.equal(parsedClips[0].title, 'The Daily Stoic');
+    assert.equal(parsedClips[0].author, 'Holiday, Ryan');
+    assert.equal(parsedClips[0].page, 1);
+    assert.equal(parsedClips[0].date, '2026-11-12');
+    assert.equal(parsedClips[0].text, '“When you are distressed, check your judgment.”');
+    assert.ok(parsedClips[0].clipId.startsWith('c-'));
+    const matchedStoic = sg.matchClippingsForBook(parsedClips, { title: 'The Daily Stoic: 366 Meditations' });
+    assert.equal(matchedStoic.length, 1);
+    assert.equal(matchedStoic[0].clipId, parsedClips[0].clipId);
+
+    const noteWithDurationAndQuotes = sg.formatSessionJournalNote(
+      {
+        startTime: 1795070000,
+        endTime: 1795071200,
+        durationSeconds: 1200,
+        quotes: ['“Already quoted.”', 'Plain quote.']
+      },
+      true,
+      'X4 Pro'
+    );
+    assert.ok(noteWithDurationAndQuotes.includes('20m read on X4 Pro'));
+    assert.ok(noteWithDurationAndQuotes.includes('> “Already quoted.”'));
+    assert.ok(noteWithDurationAndQuotes.includes('> "Plain quote."'));
+    const noteQuotesOnly = sg.formatSessionJournalNote({ quotes: ['Plain quote.'] }, false, 'X4 Pro');
+    assert.equal(noteQuotesOnly, '> "Plain quote."');
 
     // 8. UI regression test: Browser cookie flow, cookie badge, and Cloudflare/empty-cookie errors
     class MockUiElement {
@@ -4260,6 +4440,463 @@ async function runTests() {
     assert.equal(syncProgEl.classList.contains('cancelled'), true);
     assert.equal(syncOpEl.textContent, 'Cancelled');
     await syncDismissBtn.trigger('click');
+
+    // Case 18: Skip/Restore accidental session, 4 KB Quick-Compact, Change Edition, and Pull Status
+    await mockApi.writeFile(
+      '/.crosspoint/plugins/storygraph-sync/reading-history.json',
+      Buffer.from(
+        JSON.stringify({
+          version: 2,
+          books: {
+            [lawsPath]: {
+              sessions: [
+                {
+                  sessionId: 'c18-synced',
+                  recordType: 'reading_session',
+                  date: '2026-11-19',
+                  startDate: '2026-11-19',
+                  startTime: 1795070000,
+                  endTime: 1795071200,
+                  sortTs: 1795071200,
+                  startPercent: 0,
+                  endPercent: 40,
+                  durationSeconds: 1200,
+                  syncStatus: 'synced',
+                  journalEntryId: 'je-c18-1'
+                },
+                {
+                  sessionId: 'c18-tap',
+                  recordType: 'reading_session',
+                  date: '2026-11-20',
+                  startDate: '2026-11-20',
+                  startTime: 1795150000,
+                  endTime: 1795150015,
+                  sortTs: 1795150015,
+                  startPercent: 40,
+                  endPercent: 40,
+                  durationSeconds: 15,
+                  syncStatus: 'pending'
+                }
+              ]
+            },
+            [stoicPath]: {
+              sessions: [
+                {
+                  sessionId: 'c18-stoic-synced',
+                  recordType: 'reading_session',
+                  date: '2026-11-19',
+                  startDate: '2026-11-19',
+                  startTime: 1795075000,
+                  endTime: 1795076200,
+                  sortTs: 1795076200,
+                  startPercent: 0,
+                  endPercent: 83,
+                  durationSeconds: 1200,
+                  syncStatus: 'synced',
+                  journalEntryId: 'je-c18-2'
+                }
+              ]
+            }
+          }
+        }),
+        'utf8'
+      ).toString('base64')
+    );
+    await mockApi.writeFile(
+      '/.crosspoint/plugins/storygraph-sync/events.jsonl',
+      Buffer.from(
+        [
+          JSON.stringify({ e: 'reader.session', id: 'c18-tap', ts: 1795150015, vars: { book: lawsPath, start_percent: '40', end_percent: '40', duration_seconds: '15', start_time: '1795150000', end_time: '1795150015' } }),
+          JSON.stringify({ e: 'reader.session', id: 'c18-stoic-synced', ts: 1795076200, vars: { book: stoicPath, start_percent: '0', end_percent: '83', duration_seconds: '1200', start_time: '1795075000', end_time: '1795076200' } })
+        ].join('\n') + '\n',
+        'utf8'
+      ).toString('base64')
+    );
+    await mockApi.writeFile(
+      '/.crosspoint/plugins/storygraph-sync/storygraph-map.json',
+      Buffer.from(
+        JSON.stringify({
+          version: 1,
+          books: {
+            [lawsPath]: {
+              bookId: 'book-daily-laws',
+              title: 'Sample Non-Fiction A',
+              author: 'Author Alpha',
+              sdPath: lawsPath,
+              trackingMode: 'percentage',
+              pageCount: 464,
+              status: 'currently-reading',
+              lastSyncedPercent: 40,
+              lastSyncedAt: '2026-11-19T00:00:00.000Z'
+            },
+            [stoicPath]: {
+              bookId: 'book-daily-stoic',
+              title: 'Sample Non-Fiction B',
+              author: 'Author Beta',
+              sdPath: stoicPath,
+              trackingMode: 'pages',
+              pageCount: 416,
+              status: 'currently-reading',
+              lastSyncedPercent: 83,
+              lastSyncedAt: '2026-11-19T00:00:00.000Z'
+            }
+          }
+        }),
+        'utf8'
+      ).toString('base64')
+    );
+    sgState.books['book-daily-laws'].lastReachedPercent = 40;
+    sgState.books['book-daily-stoic'].lastReachedPercent = 83;
+    await refreshBtn.trigger('click');
+
+    // 18a. Skip accidental session clears Journal unsynced / Needs Sync, and Restore brings it back
+    assert.equal(getTab('needs-sync').textContent, 'Needs Sync (1)');
+    const lawsCard18 = booksListEl.querySelectorAll('.sg-book').find((el) => el.getAttribute('data-book-key') === lawsPath);
+    assert.ok(lawsCard18 && lawsCard18.textContent.includes('Journal unsynced'));
+    const skipSessBtn18 = lawsCard18.querySelectorAll('button').find(
+      (b) => b.getAttribute('data-act') === 'skip-session' && b.getAttribute('data-sid') === 'c18-tap'
+    );
+    assert.ok(skipSessBtn18, 'Case 18a: Pending session must render Skip button');
+    await booksListEl.trigger('click', { target: skipSessBtn18 });
+    await waitForLong(() => getTab('needs-sync').textContent === 'Needs Sync (0)', 'Case 18a: Skipping session clears Needs Sync');
+
+    const lawsCardAfterSkip = booksListEl.querySelectorAll('.sg-book').find((el) => el.getAttribute('data-book-key') === lawsPath);
+    assert.ok(lawsCardAfterSkip.querySelector('.sg-history-skipped'), 'Case 18a: Skipped row must have .sg-history-skipped');
+    assert.ok(lawsCardAfterSkip.textContent.includes('1 skipped'), 'Case 18a: History summary must note 1 skipped');
+    assert.equal(syncAllBtn.disabled, true, 'Case 18a: Sync All must disable when only pending session was skipped');
+
+    const restoreSessBtn18 = lawsCardAfterSkip.querySelectorAll('button').find(
+      (b) => b.getAttribute('data-act') === 'unskip-session' && b.getAttribute('data-sid') === 'c18-tap'
+    );
+    assert.ok(restoreSessBtn18, 'Case 18a: Skipped session must render Restore button');
+    await booksListEl.trigger('click', { target: restoreSessBtn18 });
+    await waitForLong(() => getTab('needs-sync').textContent === 'Needs Sync (1)', 'Case 18a: Restoring session restores Needs Sync');
+
+    // 18b. 4 KB outbox alert & one-click Compact Now (no confirm prompt)
+    const bigLines = [];
+    for (let i = 0; i < 40; i++) {
+      bigLines.push(JSON.stringify({ e: 'reader.exit', id: `c18-big-${i}`, ts: 1795160000 + i, vars: { book: lawsPath, percent: '40', padding: 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx' } }));
+    }
+    await mockApi.writeFile('/.crosspoint/plugins/storygraph-sync/events.jsonl', Buffer.from(bigLines.join('\n') + '\n', 'utf8').toString('base64'));
+    await refreshBtn.trigger('click');
+
+    const outboxAlertEl = mockContainer.querySelector('#sg-outbox-alert');
+    const quickCompactBtn = mockContainer.querySelector('#sg-quick-compact');
+    assert.ok(outboxAlertEl && outboxAlertEl.classList.contains('show'), 'Case 18b: Outbox alert bar must show when >= 3072 B');
+    assert.ok(quickCompactBtn, 'Case 18b: #sg-quick-compact button must exist');
+    confirmCalls = 0;
+    await quickCompactBtn.trigger('click');
+    await waitForLong(() => !outboxAlertEl.classList.contains('show') && !wrapEl.classList.contains('sg-busy'), 'Case 18b: Quick-compact must clear outbox alert');
+    assert.equal(confirmCalls, 0, 'Case 18b: Compact Now must not prompt for confirmation');
+    await syncDismissBtn.trigger('click');
+
+    // 18c. Change Edition without unlinking preserves reading-history.json
+    const lawsCard18c = booksListEl.querySelectorAll('.sg-book').find((el) => el.getAttribute('data-book-key') === lawsPath);
+    const changeEdBtn18 = lawsCard18c.querySelectorAll('button').find((b) => b.getAttribute('data-act') === 'toggle-link');
+    assert.ok(changeEdBtn18 && changeEdBtn18.textContent === 'Change Edition', 'Case 18c: Linked card must have Change Edition button');
+    await booksListEl.trigger('click', { target: changeEdBtn18 });
+
+    const lawsLinkerCard18 = booksListEl.querySelectorAll('.sg-book').find((el) => el.getAttribute('data-book-key') === lawsPath);
+    assert.ok(lawsLinkerCard18.querySelector('.sg-linker'), 'Case 18c: Linker must open inline on linked card');
+    const crCurrentBtn18 = lawsLinkerCard18.querySelectorAll('button').find(
+      (b) => b.getAttribute('data-act') === 'pick-cr' && b.getAttribute('data-bookid') === 'book-daily-laws'
+    );
+    if (crCurrentBtn18) {
+      assert.equal(crCurrentBtn18.disabled, true, 'Case 18c: Current Reads chip for current edition must be disabled');
+    }
+    const searchBtn18 = lawsLinkerCard18.querySelectorAll('button').find((b) => b.getAttribute('data-act') === 'search');
+    await booksListEl.trigger('click', { target: searchBtn18 });
+    await waitForLong(() => !wrapEl.classList.contains('sg-busy') && !verifyBtn.disabled, 'Case 18c: Edition search 1 finished');
+    await syncDismissBtn.trigger('click');
+
+    const lawsResCard18 = booksListEl.querySelectorAll('.sg-book').find((el) => el.getAttribute('data-book-key') === lawsPath);
+    const currentEdBtn18 = lawsResCard18.querySelectorAll('button').find(
+      (b) => b.getAttribute('data-act') === 'pick-res' && b.getAttribute('data-bookid') === 'book-daily-laws'
+    );
+    assert.ok(currentEdBtn18 && currentEdBtn18.disabled && currentEdBtn18.textContent === 'Current', 'Case 18c: Current edition button must be disabled');
+
+    const searchInp18c = lawsResCard18.querySelectorAll('input').find((el) => el.getAttribute('data-role') === 'search-q');
+    searchInp18c.value = 'Sample Series Vol. 9';
+    const searchBtn18b = lawsResCard18.querySelectorAll('button').find((b) => b.getAttribute('data-act') === 'search');
+    await booksListEl.trigger('click', { target: searchBtn18b });
+    await waitForLong(() => !wrapEl.classList.contains('sg-busy') && !verifyBtn.disabled, 'Case 18c: Edition search 2 finished');
+    await syncDismissBtn.trigger('click');
+
+    const lawsResCard18b = booksListEl.querySelectorAll('.sg-book').find((el) => el.getAttribute('data-book-key') === lawsPath);
+    const switchEdBtn18 = lawsResCard18b.querySelectorAll('button').find(
+      (b) => b.getAttribute('data-act') === 'pick-res' && b.getAttribute('data-bookid') === 'book-mt-9'
+    );
+    assert.ok(switchEdBtn18 && !switchEdBtn18.disabled && switchEdBtn18.textContent === 'Switch', 'Case 18c: Other edition button must say Switch');
+    await booksListEl.trigger('click', { target: switchEdBtn18 });
+    await waitForLong(() => syncOpEl.textContent === 'Edition updated', 'Case 18c: Switching edition finished');
+    await syncDismissBtn.trigger('click');
+
+    const mapAfterSwitch = JSON.parse(await (await nodeFetch(`${base}/plugin?name=storygraph-sync&file=storygraph-map.json`)).text());
+    assert.equal(mapAfterSwitch.books[lawsPath].bookId, 'book-mt-9');
+    assert.equal(mapAfterSwitch.books[lawsPath].pageCount, 320);
+    const histAfterSwitch = JSON.parse(await (await nodeFetch(`${base}/plugin?name=storygraph-sync&file=reading-history.json`)).text());
+    assert.equal(histAfterSwitch.books[lawsPath].sessions.length, 2, 'Case 18c: Changing edition must preserve reading-history.json sessions');
+
+    // 18d. Pull Status (single-book Read + batch Paused & Cancel)
+    sgState.books['book-mt-9'] = {
+      title: 'Sample Series Vol. 9',
+      statusLabel: 'read',
+      pages: 320,
+      progressType: 'percentage',
+      lastReachedPercent: 100,
+      lastReachedPages: 320,
+      readInstanceId: 'ri-pull-1',
+      finishedLabel: 'Nov 25, 2026',
+      journalEntries: []
+    };
+    const lawsCard18d = booksListEl.querySelectorAll('.sg-book').find((el) => el.getAttribute('data-book-key') === lawsPath);
+    const pullBtn18 = lawsCard18d.querySelectorAll('button').find((b) => b.getAttribute('data-act') === 'pull-status');
+    assert.ok(pullBtn18, 'Case 18d: Linked card must render Pull button');
+    await booksListEl.trigger('click', { target: pullBtn18 });
+    await waitForLong(() => !wrapEl.classList.contains('sg-busy') && !verifyBtn.disabled, 'Case 18d: Single Pull finished');
+    await syncDismissBtn.trigger('click');
+
+    const mapAfterPull1 = JSON.parse(await (await nodeFetch(`${base}/plugin?name=storygraph-sync&file=storygraph-map.json`)).text());
+    assert.equal(mapAfterPull1.books[lawsPath].status, 'read');
+    assert.equal(mapAfterPull1.books[lawsPath].lastSyncedPercent, 100);
+    assert.equal(mapAfterPull1.books[lawsPath].lastSyncedFinishDate, '2026-11-25');
+
+    // Batch Pull Status -> updates stoicPath to Paused
+    sgState.books['book-daily-stoic'].statusLabel = 'paused';
+    sgState.books['book-daily-stoic'].lastReachedPercent = 60;
+    const pullAllBtn18 = mockContainer.querySelector('#sg-pull-all');
+    assert.ok(pullAllBtn18, 'Case 18d: #sg-pull-all button must render');
+    await pullAllBtn18.trigger('click');
+    await waitForLong(() => !wrapEl.classList.contains('sg-busy') && !verifyBtn.disabled, 'Case 18d: Batch Pull Status finished');
+    await syncDismissBtn.trigger('click');
+
+    const mapAfterBatchPull = JSON.parse(await (await nodeFetch(`${base}/plugin?name=storygraph-sync&file=storygraph-map.json`)).text());
+    assert.equal(mapAfterBatchPull.books[stoicPath].status, 'paused');
+    assert.equal(mapAfterBatchPull.books[stoicPath].lastSyncedPercent, 60);
+    const stoicCard18d = booksListEl.querySelectorAll('.sg-book').find((el) => el.getAttribute('data-book-key') === stoicPath);
+    assert.ok(stoicCard18d && stoicCard18d.textContent.includes('Paused'), 'Case 18d: Card must show Paused pill');
+
+    // Batch Pull Status Cancel during book 1
+    fetchToSdCalls.length = 0;
+    let cancelPullTriggered = false;
+    fetchToSdInterceptor = async () => {
+      if (!cancelPullTriggered) {
+        cancelPullTriggered = true;
+        await syncCancelBtn.trigger('click');
+      }
+      return undefined;
+    };
+    try {
+      await pullAllBtn18.trigger('click');
+      await waitForLong(() => !wrapEl.classList.contains('sg-busy') && !verifyBtn.disabled, 'Case 18d: Cancelled Batch Pull finished');
+    } finally {
+      fetchToSdInterceptor = null;
+    }
+    assert.equal(fetchToSdCalls.length, 1, 'Case 18d: Cancelling Pull Status during book 1 must stop before book 2');
+    assert.equal(syncProgEl.classList.contains('cancelled'), true);
+    assert.equal(syncOpEl.textContent, 'Cancelled');
+    await syncDismissBtn.trigger('click');
+
+    // Case 19: Paused / DNF / Resume / Start Reread (/Paused/ folder hint) & Journal Quotes from /My Clippings.txt
+    const pausedPath19 = '/Paused/Sample Non-Fiction B - Author Beta.epub';
+    await mockApi.writeFile(
+      '/.crosspoint/plugins/storygraph-sync/reading-history.json',
+      Buffer.from(
+        JSON.stringify({
+          version: 2,
+          books: {
+            [lawsPath]: {
+              sessions: [
+                {
+                  sessionId: 'c19-laws-pending',
+                  recordType: 'reading_session',
+                  date: '2026-11-19',
+                  startDate: '2026-11-19',
+                  startTime: 1795070000,
+                  endTime: 1795071200,
+                  sortTs: 1795071200,
+                  startPercent: 20,
+                  endPercent: 45,
+                  durationSeconds: 1200,
+                  syncStatus: 'pending'
+                }
+              ]
+            },
+            [pausedPath19]: {
+              sessions: [
+                {
+                  sessionId: 'c19-stoic-synced',
+                  recordType: 'reading_session',
+                  date: '2026-11-20',
+                  startDate: '2026-11-20',
+                  startTime: 1795150000,
+                  endTime: 1795151200,
+                  sortTs: 1795151200,
+                  startPercent: 0,
+                  endPercent: 60,
+                  durationSeconds: 1200,
+                  syncStatus: 'synced',
+                  journalEntryId: 'je-c19-s1'
+                }
+              ]
+            }
+          }
+        }),
+        'utf8'
+      ).toString('base64')
+    );
+    await mockApi.writeFile(
+      '/.crosspoint/plugins/storygraph-sync/events.jsonl',
+      Buffer.from(
+        [
+          JSON.stringify({ e: 'reader.session', id: 'c19-laws-pending', ts: 1795071200, vars: { book: lawsPath, start_percent: '20', end_percent: '45', duration_seconds: '1200', start_time: '1795070000', end_time: '1795071200' } }),
+          JSON.stringify({ e: 'reader.session', id: 'c19-stoic-synced', ts: 1795151200, vars: { book: pausedPath19, start_percent: '0', end_percent: '60', duration_seconds: '1200', start_time: '1795150000', end_time: '1795151200' } })
+        ].join('\n') + '\n',
+        'utf8'
+      ).toString('base64')
+    );
+    await mockApi.writeFile(
+      '/.crosspoint/plugins/storygraph-sync/storygraph-map.json',
+      Buffer.from(
+        JSON.stringify({
+          version: 1,
+          books: {
+            [lawsPath]: {
+              bookId: 'book-daily-laws',
+              title: 'Sample Non-Fiction A',
+              author: 'Author Alpha',
+              sdPath: lawsPath,
+              trackingMode: 'percentage',
+              pageCount: 464,
+              status: 'currently-reading',
+              lastSyncedPercent: 20,
+              lastSyncedAt: '2026-11-18T00:00:00.000Z'
+            },
+            [pausedPath19]: {
+              bookId: 'book-daily-stoic',
+              title: 'Sample Non-Fiction B',
+              author: 'Author Beta',
+              sdPath: pausedPath19,
+              trackingMode: 'pages',
+              pageCount: 416,
+              status: 'currently-reading',
+              lastSyncedPercent: 60,
+              lastSyncedAt: '2026-11-20T00:00:00.000Z'
+            }
+          }
+        }),
+        'utf8'
+      ).toString('base64')
+    );
+    sgState.books['book-daily-laws'].statusLabel = 'currently reading';
+    sgState.books['book-daily-laws'].lastReachedPercent = 20;
+    sgState.books['book-daily-laws'].journalEntries = [];
+    sgState.books['book-daily-stoic'].statusLabel = 'currently reading';
+    sgState.books['book-daily-stoic'].lastReachedPercent = 60;
+    sgState.books['book-daily-stoic'].journalEntries = [];
+    await refreshBtn.trigger('click');
+
+    // 19a. /Paused/ folder hint + Pause (no confirm prompt) + Resume + DNF + Start Reread
+    const pausedCard19 = booksListEl.querySelectorAll('.sg-book').find((el) => el.getAttribute('data-book-key') === pausedPath19);
+    assert.ok(pausedCard19 && pausedCard19.textContent.includes('In /Paused/'), 'Case 19a: Card in /Paused/ must show folder hint pill');
+    const pauseBtn19 = pausedCard19.querySelectorAll('button').find((b) => b.getAttribute('data-act') === 'mark-paused');
+    assert.ok(pauseBtn19 && pauseBtn19.classList.contains('sg-btn-primary'), 'Case 19a: Pause button must be primary when inside /Paused/');
+    sgState.posts.length = 0;
+    confirmCalls = 0;
+    await booksListEl.trigger('click', { target: pauseBtn19 });
+    await waitForLong(() => !wrapEl.classList.contains('sg-busy') && !verifyBtn.disabled, 'Case 19a: Pause finished');
+    await syncDismissBtn.trigger('click');
+    assert.equal(confirmCalls, 0, 'Case 19a: Pause inside /Paused/ must skip confirmation');
+    assert.ok(sgState.posts.some((p) => p.path === '/update-status.js' && p.bid === 'book-daily-stoic' && p.st === 'paused'));
+
+    const pausedCardAfter = booksListEl.querySelectorAll('.sg-book').find((el) => el.getAttribute('data-book-key') === pausedPath19);
+    assert.ok(pausedCardAfter.textContent.includes('Paused'));
+    const resumeBtn19 = pausedCardAfter.querySelectorAll('button').find((b) => b.getAttribute('data-act') === 'resume-reading');
+    assert.ok(resumeBtn19, 'Case 19a: Paused card must show Resume button');
+    await booksListEl.trigger('click', { target: resumeBtn19 });
+    await waitForLong(() => !wrapEl.classList.contains('sg-busy') && !verifyBtn.disabled, 'Case 19a: Resume finished');
+    await syncDismissBtn.trigger('click');
+    assert.ok(sgState.posts.some((p) => p.path === '/update-status.js' && p.bid === 'book-daily-stoic' && p.st === 'currently-reading'));
+
+    const resumedCard19 = booksListEl.querySelectorAll('.sg-book').find((el) => el.getAttribute('data-book-key') === pausedPath19);
+    const dnfBtn19 = resumedCard19.querySelectorAll('button').find((b) => b.getAttribute('data-act') === 'mark-dnf');
+    assert.ok(dnfBtn19, 'Case 19a: Active card must show DNF button');
+    confirmCalls = 0;
+    await booksListEl.trigger('click', { target: dnfBtn19 });
+    await waitForLong(() => !wrapEl.classList.contains('sg-busy') && !verifyBtn.disabled, 'Case 19a: DNF finished');
+    await syncDismissBtn.trigger('click');
+    assert.equal(confirmCalls, 1, 'Case 19a: DNF outside /DNF/ must prompt once');
+    assert.ok(sgState.posts.some((p) => p.path === '/update-status.js' && p.bid === 'book-daily-stoic' && p.st === 'did-not-finish'));
+    const dnfCard19 = booksListEl.querySelectorAll('.sg-book').find((el) => el.getAttribute('data-book-key') === pausedPath19);
+    assert.ok(dnfCard19.textContent.includes('DNF'));
+
+    // Mark stoic Read then Start Reread -> resets lastSyncedPercent to 0 and preserves history
+    const markReadBtn19 = dnfCard19.querySelectorAll('button').find((b) => b.getAttribute('data-act') === 'mark-read');
+    await booksListEl.trigger('click', { target: markReadBtn19 });
+    await waitForLong(() => !wrapEl.classList.contains('sg-busy') && !verifyBtn.disabled, 'Case 19a: Mark Read finished');
+    await syncDismissBtn.trigger('click');
+
+    const readCard19 = booksListEl.querySelectorAll('.sg-book').find((el) => el.getAttribute('data-book-key') === pausedPath19);
+    const rereadBtn19 = readCard19.querySelectorAll('button').find((b) => b.getAttribute('data-act') === 'start-reread');
+    assert.ok(rereadBtn19, 'Case 19a: Read card must show Start Reread button');
+    await booksListEl.trigger('click', { target: rereadBtn19 });
+    await waitForLong(() => !wrapEl.classList.contains('sg-busy') && !verifyBtn.disabled, 'Case 19a: Start Reread finished');
+    await syncDismissBtn.trigger('click');
+
+    const mapAfterReread = JSON.parse(await (await nodeFetch(`${base}/plugin?name=storygraph-sync&file=storygraph-map.json`)).text());
+    assert.equal(mapAfterReread.books[pausedPath19].status, 'rereading');
+    assert.equal(mapAfterReread.books[pausedPath19].lastSyncedPercent, 0);
+    const histAfterReread = JSON.parse(await (await nodeFetch(`${base}/plugin?name=storygraph-sync&file=reading-history.json`)).text());
+    assert.equal(histAfterReread.books[pausedPath19].sessions.length, 1, 'Case 19a: Start Reread must preserve prior history sessions');
+    const rereadCard19 = booksListEl.querySelectorAll('.sg-book').find((el) => el.getAttribute('data-book-key') === pausedPath19);
+    assert.ok(rereadCard19.textContent.includes('Rereading'), 'Case 19a: Reread card must render Rereading pill');
+
+    // 19b. Journal Quotes from /My Clippings.txt: load -> attach to pending session -> Sync Journal includes quote + Post standalone quote
+    const lawsCard19 = booksListEl.querySelectorAll('.sg-book').find((el) => el.getAttribute('data-book-key') === lawsPath);
+    const quotesToggleBtn = lawsCard19.querySelectorAll('button').find((b) => b.getAttribute('data-act') === 'toggle-quotes');
+    assert.ok(quotesToggleBtn, 'Case 19b: Linked book must render Quotes button in Reading history');
+    await booksListEl.trigger('click', { target: quotesToggleBtn });
+    await waitForLong(() => !wrapEl.classList.contains('sg-busy') && !verifyBtn.disabled, 'Case 19b: Load Clippings finished');
+
+    const lawsQuotesCard = booksListEl.querySelectorAll('.sg-book').find((el) => el.getAttribute('data-book-key') === lawsPath);
+    assert.ok(lawsQuotesCard.querySelector('.sg-quotes-box'), 'Case 19b: Quotes panel must open');
+    assert.ok(lawsQuotesCard.textContent.includes('First real highlight from Sample Non-Fiction A'), 'Case 19b: Matched collapsed highlight must render');
+    const attachQuoteBtn = lawsQuotesCard.querySelectorAll('button').find((b) => b.getAttribute('data-act') === 'toggle-quote');
+    assert.ok(attachQuoteBtn, 'Case 19b: Attach button must render when pending session exists');
+    await booksListEl.trigger('click', { target: attachQuoteBtn });
+    await waitForLong(() => !wrapEl.classList.contains('sg-busy') && !verifyBtn.disabled, 'Case 19b: Attach quote finished');
+
+    const lawsCardAttached = booksListEl.querySelectorAll('.sg-book').find((el) => el.getAttribute('data-book-key') === lawsPath);
+    assert.ok(lawsCardAttached.textContent.includes('1 quote'), 'Case 19b: Session row must display 1 quote badge');
+
+    const syncJournalBtn19 = lawsCardAttached.querySelectorAll('button').find((b) => b.getAttribute('data-act') === 'sync-journal');
+    assert.ok(syncJournalBtn19, 'Case 19b: Sync Journal button must render');
+    sgState.posts.length = 0;
+    await booksListEl.trigger('click', { target: syncJournalBtn19 });
+    await waitForLong(() => !wrapEl.classList.contains('sg-busy') && !verifyBtn.disabled, 'Case 19b: Sync Journal finished');
+    await syncDismissBtn.trigger('click');
+
+    const postedWithQuote = sgState.posts.find((p) => p.path === '/update-progress-with-note' && p.bid === 'book-daily-laws');
+    assert.ok(postedWithQuote, 'Case 19b: Sync Journal must post to /update-progress-with-note');
+    assert.ok(
+      String(postedWithQuote.note || '').includes('20m read') &&
+        String(postedWithQuote.note || '').includes('> “First real highlight from Sample Non-Fiction A.”'),
+      `Case 19b: Posted note must include duration and attached quote, got: ${postedWithQuote.note}`
+    );
+
+    // Standalone Post Quote
+    sgState.posts.length = 0;
+    const lawsCardPostQ = booksListEl.querySelectorAll('.sg-book').find((el) => el.getAttribute('data-book-key') === lawsPath);
+    const postQuoteBtn = lawsCardPostQ.querySelectorAll('button').find((b) => b.getAttribute('data-act') === 'post-quote');
+    assert.ok(postQuoteBtn, 'Case 19b: Standalone Post quote button must render');
+    await booksListEl.trigger('click', { target: postQuoteBtn });
+    await waitForLong(() => !wrapEl.classList.contains('sg-busy') && !verifyBtn.disabled, 'Case 19b: Standalone post quote finished');
+    await syncDismissBtn.trigger('click');
+    const standalonePosted = sgState.posts.find((p) => p.path === '/update-progress-with-note' && p.bid === 'book-daily-laws');
+    assert.ok(
+      standalonePosted && String(standalonePosted.note || '').includes('> “First real highlight from Sample Non-Fiction A.”'),
+      'Case 19b: Standalone Post must submit formatted quote to StoryGraph journal'
+    );
   } finally {
     await new Promise((resolve) => server.close(resolve));
   }

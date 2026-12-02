@@ -382,6 +382,27 @@ export function createMockServer({ live = false } = {}) {
         lastReachedPages: 0
       }
     },
+    clippingsText: [
+      '\uFEFFSample Non-Fiction A (Author Alpha)',
+      '- Your Highlight on Page 12 | Chapter 2 | Added on Thursday, November 19, 2026, 09:10 AM',
+      '',
+      '“First',
+      '==========',
+      'Sample Non-Fiction A (Author Alpha)',
+      '- Your Highlight on Page 12 | Chapter 2 | Added on Thursday, November 19, 2026, 09:11 AM',
+      '',
+      '“First real highlight from Sample Non-Fiction A.”',
+      '==========',
+      'Sample Non-Fiction A (Author Alpha)',
+      '- Your Bookmark on Page 15 | Added on Thursday, November 19, 2026, 09:12 AM',
+      '',
+      'Bookmark',
+      '==========',
+      'Sample Non-Fiction B (Author Beta)',
+      '- Your Highlight on Page 44 | Chapter 4 | Added on Friday, November 20, 2026, 08:30 PM',
+      '',
+      'Focus on what you control.'
+    ].join('\n') + '\n==========\n',
     posts: []
   };
 
@@ -492,6 +513,11 @@ export function createMockServer({ live = false } = {}) {
       if (target.startsWith('/.crosspoint')) {
         res.writeHead(403, { 'Content-Type': 'text/plain' });
         res.end('Access denied to protected path');
+        return;
+      }
+      if (target === '/My Clippings.txt' && sgState.clippingsText !== null) {
+        res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end(sgState.clippingsText);
         return;
       }
       res.writeHead(404);
