@@ -24,7 +24,9 @@ jobs:
       - name: Build & verify plugin
         run: |
           node scripts/build.mjs
+          node --check src/core.js
           node --check src/plugin.js
+          node --check storygraph-sync.crosspoint-plugin/core.js
           node --check storygraph-sync.crosspoint-plugin/plugin.js
           node --check scripts/build.mjs
           node --check scripts/extract-release-notes.mjs

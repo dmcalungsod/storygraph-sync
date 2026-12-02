@@ -2,6 +2,17 @@
 
 All notable changes to **StoryGraph Sync for CrossPoint** are documented in this file.
 
+## [v1.0.4] - 2026-12-02
+
+### Added
+- **Bookshelf UI (default view) & Shelf/List toggle:** Responsive Bookshelf layout (`sg-view-shelf`) with larger `2:3` portrait book covers, continuous light/dark shelf planks, row-aligned bookplates, hover-animated action overlays (`Sync Now` / `Link Book` + `⋯` menu, always accessible on touch devices), smooth reveal and auto-scroll when expanding **Reading history** or the edition linker to full width, and a toolbar **Shelf / List** toggle persisted to `localStorage` and SD `storygraph-map.json` (`prefs.viewMode`).
+- **StoryGraph book covers:** Extracts and validates StoryGraph cover URLs (`normalizeCoverUrl`) across Current Reads (**Verify Session**), edition search results, syncs, status updates, and **Pull Status**, caching `coverUrl` in `storygraph-map.json` with a clothbound monogram placeholder fallback.
+- **DNF from Paused books:** Paused book menus now include **DNF** alongside **Resume** and **Mark Read** (with `/DNF/` SD folder detection and skip-confirm).
+
+### Changed
+- **Hidden `⋯` book options menu (`details.sg-menu`):** Keeps only the primary action (**Sync Now** / **Re-sync** or **Link Book**) inline and tucks secondary/destructive actions (**Resume**, **Mark Read**, **Pause**, **DNF**, **Start Reread**, **Pull Status**, **Change Edition**, **Unlink**, **Ignore**, **Remove**) into an animated dropdown menu with `/Paused/` and `/DNF/` folder-hint highlighting.
+- **Modular `core.js` + `plugin.js` split (`src/core.js`, `scripts/build.mjs`, `manifest.json`, `release.yml`):** Extracted pure parsers, history ledger, clippings, and sync helpers into `core.js` (loaded dynamically via `api.pluginFile('core.js')`), reducing built `plugin.js` to ~187 KB (~75 KB headroom under CrossInk's `256 KB` cap; `core.js` ~92 KB).
+
 ## [v1.0.3] - 2026-12-02
 
 ### Added

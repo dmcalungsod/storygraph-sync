@@ -8,6 +8,7 @@ import { compactSource } from '../scripts/build.mjs';
 import { extractReleaseNotes } from '../scripts/extract-release-notes.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const CORE_JS_PATH = path.resolve(__dirname, '..', 'storygraph-sync.crosspoint-plugin', 'core.js');
 const PLUGIN_JS_PATH = path.resolve(__dirname, '..', 'storygraph-sync.crosspoint-plugin', 'plugin.js');
 
 // Minimal HTML tree + CSS selector DOMParser shim for Node tests
@@ -233,6 +234,7 @@ async function runTests() {
   }
 
   let registeredPlugin = null;
+  const coreCode = await fs.readFile(CORE_JS_PATH, 'utf8');
   const code = await fs.readFile(PLUGIN_JS_PATH, 'utf8');
   const sandbox = {
     DOMParser: MiniDOMParser,
@@ -247,6 +249,7 @@ async function runTests() {
     }
   };
   sandbox.globalThis = sandbox;
+  vm.runInNewContext(coreCode, sandbox, { filename: 'core.js' });
   vm.runInNewContext(code, sandbox, { filename: 'plugin.js' });
 
   assert.equal(typeof registeredPlugin, 'function', 'CrossPoint.registerPlugin must be called synchronously');
@@ -808,6 +811,15 @@ async function runTests() {
     assert.equal(homeParsed.csrf, 'mock-csrf-token-123');
     assert.equal(homeParsed.currentReads.length, 2);
     assert.equal(homeParsed.currentReads[0].bookId, 'book-daily-laws');
+    assert.equal(homeParsed.currentReads[0].coverUrl, 'https://cdn.thestorygraph.com/cover-daily-laws');
+
+    // normalizeCoverUrl validation & rejection of logos/avatars/unsafe schemes
+    assert.equal(sg.normalizeCoverUrl('https://cdn.thestorygraph.com/abc123'), 'https://cdn.thestorygraph.com/abc123');
+    assert.equal(sg.normalizeCoverUrl('/cover-rel.jpg'), 'https://app.thestorygraph.com/cover-rel.jpg');
+    assert.equal(sg.normalizeCoverUrl('https://assets.thestorygraph.com/assets/logo-no-text-123.png'), '');
+    assert.equal(sg.normalizeCoverUrl('//evil.example/x.jpg'), '');
+    assert.equal(sg.normalizeCoverUrl('javascript:alert(1)'), '');
+    assert.equal(sg.normalizeCoverUrl('data:image/png;base64,AAAA'), '');
 
     // Relay GET on large homepage must trigger 502 overflow
     const relayLarge = await fetch(`${base}/api/relay`, {
@@ -833,7 +845,9 @@ async function runTests() {
       })
     });
     const searchHtml = await (await fetch(`${base}/plugin?name=storygraph-sync&file=tmp-fetch.html`)).text();
-    assert.equal(sg.parseStoryGraphSearch(searchHtml, false).results.length, 2);
+    const searchParsedNoAudio = sg.parseStoryGraphSearch(searchHtml, false);
+    assert.equal(searchParsedNoAudio.results.length, 2);
+    assert.equal(searchParsedNoAudio.results[0].coverUrl, 'https://cdn.thestorygraph.com/cover-daily-laws');
     assert.equal(sg.parseStoryGraphSearch(searchHtml, true).results.length, 3);
 
     // Book page parsing
@@ -850,11 +864,31 @@ async function runTests() {
     const bookHtml = await (await fetch(`${base}/plugin?name=storygraph-sync&file=tmp-fetch.html`)).text();
     const bookParsed = sg.parseStoryGraphBookPage(bookHtml, 'book-daily-stoic');
     assert.equal(bookParsed.status, 'currently-reading');
+    assert.equal(bookParsed.coverUrl, 'https://cdn.thestorygraph.com/cover-book-daily-stoic');
     assert.equal(bookParsed.progressType, 'pages');
     assert.equal(bookParsed.bookNumOfPages, 416);
     assert.equal(bookParsed.lastReachedPages, 166);
     assert.equal(bookParsed.startJournalEntryId, 'je-stoic-1');
     assert.equal(bookParsed.startedDate, '2026-10-29');
+
+    const ogFallbackParsed = sg.parseStoryGraphBookPage(
+      '<html><head><meta property="og:image" content="https://cdn.thestorygraph.com/og-fallback-1"></head><body>' +
+        '<img alt="Your profile picture" src="https://cdn.thestorygraph.com/profile-pic">' +
+        '<img src="https://assets.thestorygraph.com/assets/logo-no-text-1.png">' +
+        '</body></html>',
+      'book-og'
+    );
+    assert.equal(ogFallbackParsed.coverUrl, 'https://cdn.thestorygraph.com/og-fallback-1');
+
+    const pulledWithCover = { bookId: 'book-og', status: 'currently-reading' };
+    const pulledCoverRes = sg.applyPulledBookState(pulledWithCover, {
+      bookId: 'book-og',
+      status: 'currently-reading',
+      coverUrl: 'https://cdn.thestorygraph.com/og-fallback-1'
+    });
+    assert.equal(pulledCoverRes.changed, true);
+    assert.ok(pulledCoverRes.changes.includes('cover'));
+    assert.equal(pulledWithCover.coverUrl, 'https://cdn.thestorygraph.com/og-fallback-1');
 
     const readParsed = sg.parseStoryGraphBookPage(
       '<html><head><meta name="csrf-token" content="c1"></head><body><h3>Vol 3</h3>' +
@@ -1717,6 +1751,18 @@ async function runTests() {
       async crypto() { return {}; },
       registerAction() {}
     };
+
+    // Verify graceful error banner if core.js fails to load (e.g., 404)
+    const missingContainer = new MockUiElement('div', { id: 'plugin-missing-core' });
+    await uiRegisteredPlugin(missingContainer, {
+      name: 'storygraph-sync',
+      dir: '/.crosspoint/plugins/storygraph-sync',
+      pluginFile: () => '/plugin?name=storygraph-sync&file=missing-core.js'
+    });
+    assert.ok(
+      missingContainer.textContent.includes('failed to load core.js'),
+      `Expected graceful core.js load error, got: ${missingContainer.textContent}`
+    );
 
     await uiRegisteredPlugin(mockContainer, mockApi);
 
@@ -4897,6 +4943,226 @@ async function runTests() {
       standalonePosted && String(standalonePosted.note || '').includes('> “First real highlight from Sample Non-Fiction A.”'),
       'Case 19b: Standalone Post must submit formatted quote to StoryGraph journal'
     );
+
+    // Case 20: Paused -> DNF option, hidden ⋯ options menu, and StoryGraph book covers (cards + search results)
+    await mockApi.writeFile(
+      '/.crosspoint/plugins/storygraph-sync/reading-history.json',
+      Buffer.from(JSON.stringify({ version: 2, books: {} }), 'utf8').toString('base64')
+    );
+    await mockApi.writeFile(
+      '/.crosspoint/plugins/storygraph-sync/events.jsonl',
+      Buffer.from(
+        [
+          JSON.stringify({ e: 'reader.exit', id: 'c20-laws', ts: 1795600000, vars: { book: lawsPath, percent: '50' } }),
+          JSON.stringify({ e: 'reader.exit', id: 'c20-paused', ts: 1795600010, vars: { book: pausedPath19, percent: '60' } }),
+          JSON.stringify({ e: 'reader.exit', id: 'c20-unlinked', ts: 1795600020, vars: { book: ignSampleKey, percent: '5' } })
+        ].join('\n') + '\n',
+        'utf8'
+      ).toString('base64')
+    );
+    await mockApi.writeFile(
+      '/.crosspoint/plugins/storygraph-sync/storygraph-map.json',
+      Buffer.from(
+        JSON.stringify({
+          version: 1,
+          books: {
+            [lawsPath]: {
+              bookId: 'book-daily-laws',
+              title: 'Sample Non-Fiction A',
+              author: 'Author Alpha',
+              sdPath: lawsPath,
+              trackingMode: 'percentage',
+              pageCount: 464,
+              status: 'currently-reading',
+              lastSyncedPercent: 50,
+              lastSyncedAt: '2026-11-20T00:00:00.000Z'
+            },
+            [pausedPath19]: {
+              bookId: 'book-daily-stoic',
+              title: 'Sample Non-Fiction B',
+              author: 'Author Beta',
+              sdPath: pausedPath19,
+              trackingMode: 'pages',
+              pageCount: 416,
+              status: 'paused',
+              lastSyncedPercent: 60,
+              lastSyncedAt: '2026-11-20T00:00:00.000Z'
+            }
+          }
+        }),
+        'utf8'
+      ).toString('base64')
+    );
+    sgState.books['book-daily-laws'].statusLabel = 'currently reading';
+    sgState.books['book-daily-laws'].lastReachedPercent = 50;
+    sgState.books['book-daily-stoic'].statusLabel = 'paused';
+    sgState.books['book-daily-stoic'].lastReachedPercent = 60;
+    await refreshBtn.trigger('click');
+
+    // 20a. Hidden options menu closed by default; primary action inline; Paused card has both Resume and DNF inside menu
+    const pausedCard20 = booksListEl.querySelectorAll('.sg-book').find((el) => el.getAttribute('data-book-key') === pausedPath19);
+    const lawsCard20 = booksListEl.querySelectorAll('.sg-book').find((el) => el.getAttribute('data-book-key') === lawsPath);
+    const unlinkedCard20 = booksListEl.querySelectorAll('.sg-book').find((el) => el.getAttribute('data-book-key') === ignSampleKey);
+    assert.ok(pausedCard20 && lawsCard20 && unlinkedCard20, 'Case 20a: Expected linked, paused, and unlinked cards');
+
+    const pausedMenu = pausedCard20.querySelector('details.sg-menu');
+    const lawsMenu = lawsCard20.querySelector('details.sg-menu');
+    const unlinkedMenu = unlinkedCard20.querySelector('details.sg-menu');
+    assert.ok(pausedMenu && lawsMenu && unlinkedMenu, 'Case 20a: Each card must render a details.sg-menu dropdown');
+    assert.equal(pausedMenu.open, false, 'Case 20a: Card options menu must start closed');
+    assert.equal(lawsMenu.open, false);
+    assert.equal(unlinkedMenu.open, false);
+
+    // Inline actions contain only primary action (Re-sync or Link Book) outside .sg-menu-pop
+    const pausedInlineBtns = pausedCard20.querySelector('.sg-book-actions').children.filter((c) => c.tagName === 'button');
+    assert.deepEqual(
+      pausedInlineBtns.map((b) => b.getAttribute('data-act')),
+      ['sync'],
+      'Case 20a: Linked card must keep only Sync/Re-sync button inline outside dropdown menu'
+    );
+    const unlinkedInlineBtns = unlinkedCard20.querySelector('.sg-book-actions').children.filter((c) => c.tagName === 'button');
+    assert.deepEqual(
+      unlinkedInlineBtns.map((b) => b.getAttribute('data-act')),
+      ['toggle-link'],
+      'Case 20a: Unlinked card must keep only Link Book button inline outside dropdown menu'
+    );
+
+    const pausedMenuActs = pausedCard20.querySelector('.sg-menu-pop').querySelectorAll('button').map((b) => b.getAttribute('data-act'));
+    assert.deepEqual(
+      pausedMenuActs,
+      ['resume-reading', 'mark-read', 'mark-dnf', 'pull-status', 'toggle-link', 'unlink'],
+      'Case 20a: Paused book menu must include Resume, Mark Read, DNF, Pull Status, Change Edition, Unlink'
+    );
+
+    // Opening lawsMenu closes pausedMenu when toggled, and updates .sg-menu-open
+    pausedMenu.open = true;
+    await pausedMenu.trigger('toggle');
+    assert.equal(pausedCard20.classList.contains('sg-menu-open'), true);
+    lawsMenu.open = true;
+    await lawsMenu.trigger('toggle');
+    assert.equal(lawsCard20.classList.contains('sg-menu-open'), true);
+    assert.equal(pausedMenu.open, false, 'Case 20a: Opening another menu must close the previously open menu');
+    assert.equal(pausedCard20.classList.contains('sg-menu-open'), false);
+
+    // Clicking DNF on Paused book closes menu and marks book did-not-finish on StoryGraph
+    pausedMenu.open = true;
+    await pausedMenu.trigger('toggle');
+    const pausedDnfBtn = pausedCard20.querySelector('.sg-menu-pop').querySelector('button[data-act="mark-dnf"]');
+    assert.ok(pausedDnfBtn, 'Case 20a: Paused card must have DNF option');
+    sgState.posts.length = 0;
+    confirmCalls = 0;
+    confirmResult = true;
+    await booksListEl.trigger('click', { target: pausedDnfBtn });
+    assert.equal(pausedMenu.open, false, 'Case 20a: Clicking menu item must close dropdown menu');
+    await waitForLong(() => !wrapEl.classList.contains('sg-busy') && !verifyBtn.disabled, 'Case 20a: Paused -> DNF finished');
+    await syncDismissBtn.trigger('click');
+    assert.ok(sgState.posts.some((p) => p.path === '/update-status.js' && p.bid === 'book-daily-stoic' && p.st === 'did-not-finish'));
+    const dnfCard20 = booksListEl.querySelectorAll('.sg-book').find((el) => el.getAttribute('data-book-key') === pausedPath19);
+    assert.ok(dnfCard20.textContent.includes('DNF'));
+
+    // 20b. Book covers: placeholder initially, Verify Session populates Current Reads covers, Pull Status populates cover, Search shows cover thumbnails
+    assert.equal(lawsCard20.querySelector('img.sg-cover-img'), null, 'Case 20b: Card without coverUrl must show monogram placeholder instead of img');
+    assert.ok(lawsCard20.querySelector('.sg-cover-ph'), 'Case 20b: Placeholder .sg-cover-ph must render');
+    assert.equal(dnfCard20.querySelector('img.sg-cover-img')?.getAttribute('src'), 'https://cdn.thestorygraph.com/cover-book-daily-stoic', 'Case 20b: Status update saves book page coverUrl to map & card');
+
+    await verifyBtn.trigger('click');
+    await waitForLong(() => !wrapEl.classList.contains('sg-busy') && !verifyBtn.disabled, 'Case 20b: Verify session saves Current Reads covers');
+    await syncDismissBtn.trigger('click');
+
+    const mapAfterVerify20 = JSON.parse(await (await nodeFetch(`${base}/plugin?name=storygraph-sync&file=storygraph-map.json`)).text());
+    assert.equal(mapAfterVerify20.books[lawsPath].coverUrl, 'https://cdn.thestorygraph.com/cover-daily-laws');
+    const lawsCardCover20 = booksListEl.querySelectorAll('.sg-book').find((el) => el.getAttribute('data-book-key') === lawsPath);
+    const lawsCoverImg = lawsCardCover20.querySelector('img.sg-cover-img');
+    assert.ok(lawsCoverImg, 'Case 20b: Card must render img.sg-cover-img after Verify Session populates coverUrl');
+    assert.equal(lawsCoverImg.getAttribute('src'), 'https://cdn.thestorygraph.com/cover-daily-laws');
+    assert.equal(lawsCoverImg.getAttribute('referrerpolicy'), 'no-referrer');
+
+    // Search results render .sg-res-cover thumbnail
+    const unlinkedCard20b = booksListEl.querySelectorAll('.sg-book').find((el) => el.getAttribute('data-book-key') === ignSampleKey);
+    const linkBtn20 = unlinkedCard20b.querySelector('button[data-act="toggle-link"]');
+    await booksListEl.trigger('click', { target: linkBtn20 });
+    const unlinkedOpen20 = booksListEl.querySelectorAll('.sg-book').find((el) => el.getAttribute('data-book-key') === ignSampleKey);
+    const qInp20 = unlinkedOpen20.querySelector('input[data-role="search-q"]');
+    qInp20.value = 'Non-Fiction A';
+    await booksListEl.trigger('input', { target: qInp20 });
+    const searchBtn20 = unlinkedOpen20.querySelector('button[data-act="search"]');
+    await booksListEl.trigger('click', { target: searchBtn20 });
+    await waitForLong(() => !wrapEl.classList.contains('sg-busy') && !verifyBtn.disabled, 'Case 20b: Search with covers finished');
+    await syncDismissBtn.trigger('click');
+    const unlinkedRes20 = booksListEl.querySelectorAll('.sg-book').find((el) => el.getAttribute('data-book-key') === ignSampleKey);
+    const resCover20 = unlinkedRes20.querySelector('img.sg-res-cover');
+    assert.ok(resCover20 && resCover20.getAttribute('src') === 'https://cdn.thestorygraph.com/cover-daily-laws', 'Case 20b: Linker search result must render .sg-res-cover');
+
+    // Case 21: Bookshelf UI default view, shelf planks, history expansion, filtered .sg-shelf-grid, and persisted Shelf/List toggle
+    assert.equal(booksListEl.classList.contains('sg-view-shelf'), true, 'Case 21: Books list must default to sg-view-shelf');
+    assert.equal(booksListEl.classList.contains('sg-view-list'), false);
+    const viewToggle21 = mockContainer.querySelector('#sg-view-toggle');
+    assert.ok(viewToggle21, 'Case 21: Expected #sg-view-toggle segmented control');
+    const shelfBtn21 = viewToggle21.querySelector('button[data-view="shelf"]');
+    const listBtn21 = viewToggle21.querySelector('button[data-view="list"]');
+    assert.ok(shelfBtn21 && listBtn21, 'Case 21: Expected Shelf and List buttons in #sg-view-toggle');
+    assert.equal(shelfBtn21.classList.contains('sg-view-active'), true, 'Case 21: Shelf button must start active');
+    assert.equal(shelfBtn21.getAttribute('aria-pressed'), 'true');
+    assert.equal(listBtn21.classList.contains('sg-view-active'), false);
+    assert.equal(listBtn21.getAttribute('aria-pressed'), 'false');
+
+    const lawsCard21 = booksListEl.querySelectorAll('.sg-book').find((el) => el.getAttribute('data-book-key') === lawsPath);
+    assert.ok(lawsCard21.querySelector('.sg-cover-stage'), 'Case 21: Book card must render .sg-cover-stage');
+    assert.ok(lawsCard21.querySelector('.sg-shelf-plank'), 'Case 21: Book card must render .sg-shelf-plank');
+
+    const histDet21 = lawsCard21.querySelector('details.sg-history');
+    assert.ok(histDet21, 'Case 21: Expected details.sg-history on card with reading history');
+    assert.equal(lawsCard21.classList.contains('sg-history-open'), Boolean(histDet21.open));
+    histDet21.open = false;
+    await histDet21.trigger('toggle');
+    assert.equal(lawsCard21.classList.contains('sg-history-open'), false, 'Case 21: Closing details.sg-history must remove .sg-history-open on .sg-book');
+    const histScrolls21 = [];
+    MockUiElement.onScrollIntoView = (el, opts) => histScrolls21.push({ key: el.getAttribute('data-book-key'), opts });
+    try {
+      histDet21.open = true;
+      await histDet21.trigger('toggle');
+      assert.equal(lawsCard21.classList.contains('sg-history-open'), true, 'Case 21: Opening details.sg-history must add .sg-history-open on .sg-book');
+      assert.ok(
+        histScrolls21.some((ev) => ev.key === lawsPath && ev.opts && ev.opts.behavior === 'smooth' && ev.opts.block === 'center'),
+        'Case 21: Opening Reading history in Shelf view must smoothly scroll to the expanded book card'
+      );
+    } finally {
+      MockUiElement.onScrollIntoView = null;
+    }
+    histDet21.open = false;
+    await histDet21.trigger('toggle');
+    assert.equal(lawsCard21.classList.contains('sg-history-open'), false, 'Case 21: Closing details.sg-history again must remove .sg-history-open on .sg-book');
+
+    const readingTab21 = tabsEl.querySelectorAll('button').find((b) => b.getAttribute('data-filter') === 'reading');
+    const allTab21 = tabsEl.querySelectorAll('button').find((b) => b.getAttribute('data-filter') === 'all');
+    assert.ok(readingTab21 && allTab21, 'Case 21: Expected Reading and All filter tabs');
+    await tabsEl.trigger('click', { target: readingTab21 });
+    assert.ok(booksListEl.querySelector('.sg-shelf-grid'), 'Case 21: Filtered view must wrap cards in .sg-shelf-grid');
+    assert.equal(booksListEl.classList.contains('sg-view-shelf'), true, 'Case 21: Filtered view must preserve sg-view-shelf');
+    await tabsEl.trigger('click', { target: allTab21 });
+
+    await viewToggle21.trigger('click', { target: listBtn21 });
+    assert.equal(booksListEl.classList.contains('sg-view-list'), true, 'Case 21: Clicking List must switch books list to sg-view-list');
+    assert.equal(booksListEl.classList.contains('sg-view-shelf'), false);
+    assert.equal(listBtn21.classList.contains('sg-view-active'), true);
+    assert.equal(listBtn21.getAttribute('aria-pressed'), 'true');
+    assert.equal(shelfBtn21.getAttribute('aria-pressed'), 'false');
+    await waitForLong(() => {
+      const rawMap = virtualFiles.get('storygraph-map.json');
+      return rawMap && JSON.parse(rawMap.toString('utf8')).prefs?.viewMode === 'list';
+    }, 'Case 21: viewMode=list must persist to storygraph-map.json prefs');
+
+    uiSandbox.localStorage.removeItem('sgSync.viewMode');
+    await refreshBtn.trigger('click');
+    assert.equal(booksListEl.classList.contains('sg-view-list'), true, 'Case 21: Refresh after localStorage wipe must restore list view from SD prefs');
+    assert.equal(listBtn21.classList.contains('sg-view-active'), true);
+
+    await viewToggle21.trigger('click', { target: shelfBtn21 });
+    assert.equal(booksListEl.classList.contains('sg-view-shelf'), true, 'Case 21: Clicking Shelf must restore sg-view-shelf');
+    await waitForLong(() => {
+      const rawMap = virtualFiles.get('storygraph-map.json');
+      return rawMap && JSON.parse(rawMap.toString('utf8')).prefs?.viewMode === 'shelf';
+    }, 'Case 21: viewMode=shelf must persist to storygraph-map.json prefs');
   } finally {
     await new Promise((resolve) => server.close(resolve));
   }

@@ -4,7 +4,7 @@
   "description": "Sync reading progress, per-session reading journals, and reading dates from CrossPoint to The StoryGraph.",
   "author": "D. Calungsod",
   "mount": "files",
-  "version": "1.0.3",
+  "version": "1.0.4",
   "compatibility": {
     "firmware_family": [
       "crosspoint"
@@ -14,6 +14,7 @@
   "files": [
     "manifest.json",
     "device.json",
+    "core.js",
     "plugin.js",
     "README.md",
     "DETAILS.md"

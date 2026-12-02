@@ -10,9 +10,19 @@ import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '..');
-const SRC = path.join(ROOT, 'src', 'plugin.js');
-const DEST = path.join(ROOT, 'storygraph-sync.crosspoint-plugin', 'plugin.js');
 const MAX_BYTES = 262144; // CrossInk /api/plugin-fs 256 KB upload cap
+const TARGETS = [
+  {
+    src: path.join(ROOT, 'src', 'core.js'),
+    dest: path.join(ROOT, 'storygraph-sync.crosspoint-plugin', 'core.js'),
+    header: '// StoryGraph Sync — Pure Core Helpers (built from src/core.js via scripts/build.mjs)\n'
+  },
+  {
+    src: path.join(ROOT, 'src', 'plugin.js'),
+    dest: path.join(ROOT, 'storygraph-sync.crosspoint-plugin', 'plugin.js'),
+    header: '// StoryGraph Sync — CrossPoint / CrossInk Browser Plugin (built from src/plugin.js via scripts/build.mjs)\n'
+  }
+];
 
 const REGEX_PREV_KEYWORDS = new Set([
   'return', 'case', 'throw', 'in', 'instanceof', 'typeof', 'void',
@@ -439,29 +449,33 @@ function emitTokens(tokens) {
   return out.join('').trim();
 }
 
-export function compactSource(src) {
+export function compactSource(src, headerComment) {
   const tokens = foldAdjacentStrings(tokenize(src));
   const body = emitTokens(tokens);
   const header =
+    headerComment ||
     '// StoryGraph Sync — CrossPoint / CrossInk Browser Plugin (built from src/plugin.js via scripts/build.mjs)\n';
   return header + body + '\n';
 }
 
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isMain) {
-  const srcText = fs.readFileSync(SRC, 'utf8');
-  const built = compactSource(srcText);
-  new vm.Script(built, { filename: 'plugin.js' });
-  fs.writeFileSync(DEST, built, 'utf8');
-  const srcBytes = Buffer.byteLength(srcText, 'utf8');
-  const builtBytes = Buffer.byteLength(built, 'utf8');
-  const saved = srcBytes - builtBytes;
-  const margin = MAX_BYTES - builtBytes;
-  console.log(
-    `Built ${path.relative(ROOT, DEST)}: ${builtBytes.toLocaleString()} B (saved ${saved.toLocaleString()} B from ${srcBytes.toLocaleString()} B; margin ${margin.toLocaleString()} B under 256 KB)`
-  );
-  if (builtBytes > MAX_BYTES) {
-    console.error(`ERROR: Built plugin.js (${builtBytes} B) exceeds CrossInk 256 KB (${MAX_BYTES} B) limit!`);
-    process.exit(1);
+  for (const target of TARGETS) {
+    const srcText = fs.readFileSync(target.src, 'utf8');
+    const built = compactSource(srcText, target.header);
+    const destName = path.basename(target.dest);
+    new vm.Script(built, { filename: destName });
+    fs.writeFileSync(target.dest, built, 'utf8');
+    const srcBytes = Buffer.byteLength(srcText, 'utf8');
+    const builtBytes = Buffer.byteLength(built, 'utf8');
+    const saved = srcBytes - builtBytes;
+    const margin = MAX_BYTES - builtBytes;
+    console.log(
+      `Built ${path.relative(ROOT, target.dest)}: ${builtBytes.toLocaleString()} B (saved ${saved.toLocaleString()} B from ${srcBytes.toLocaleString()} B; margin ${margin.toLocaleString()} B under 256 KB)`
+    );
+    if (builtBytes > MAX_BYTES) {
+      console.error(`ERROR: Built ${destName} (${builtBytes} B) exceeds CrossInk 256 KB (${MAX_BYTES} B) limit!`);
+      process.exit(1);
+    }
   }
 }

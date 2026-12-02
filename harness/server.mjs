@@ -190,12 +190,12 @@ function buildMockStoryGraphHtml(urlStr, csrfToken, state) {
       <h2>Current Reads</h2>
       <div>
         <div class="book-pane">
-          <a class="book-page-link" href="/books/book-daily-laws"><img alt="Sample Non-Fiction A by Author Alpha" src="/cover1.jpg"></a>
+          <a class="book-page-link" href="/books/book-daily-laws"><img alt="Sample Non-Fiction A by Author Alpha" src="https://cdn.thestorygraph.com/cover-daily-laws"></a>
           <p class="text-darkerGrey">Author Alpha</p>
           <span>${state.books['book-daily-laws'].lastReachedPercent}%</span>
         </div>
         <div class="book-pane">
-          <a class="book-page-link" href="/books/book-daily-stoic"><img alt="Sample Non-Fiction B by Author Beta" src="/cover2.jpg"></a>
+          <a class="book-page-link" href="/books/book-daily-stoic"><img alt="Sample Non-Fiction B by Author Beta" src="https://cdn.thestorygraph.com/cover-daily-stoic"></a>
           <p class="text-darkerGrey">Author Beta</p>
           <span>${state.books['book-daily-stoic'].lastReachedPercent}%</span>
         </div>
@@ -208,6 +208,7 @@ function buildMockStoryGraphHtml(urlStr, csrfToken, state) {
     const cards = [];
     if (!q || q.includes('non-fiction a') || q.includes('alpha')) {
       cards.push(`<div class="book-pane">
+        <div class="book-cover"><img alt="Sample Non-Fiction A" src="https://cdn.thestorygraph.com/cover-daily-laws"></div>
         <div class="book-title-author-and-series">
           <a href="/books/book-daily-laws">Sample Non-Fiction A</a>
           <a href="/authors/author-alpha">Author Alpha</a>
@@ -218,6 +219,7 @@ function buildMockStoryGraphHtml(urlStr, csrfToken, state) {
     }
     if (!q || q.includes('sample series') || q.includes('vol. 9')) {
       cards.push(`<div class="book-pane">
+        <div class="book-cover"><img alt="Sample Series Vol. 9" src="https://cdn.thestorygraph.com/cover-mt-9"></div>
         <div class="book-title-author-and-series">
           <a href="/books/book-mt-9">Sample Series Vol. 9</a>
           <a href="/authors/author-gamma">Author Gamma</a>
@@ -251,7 +253,8 @@ function buildMockStoryGraphHtml(urlStr, csrfToken, state) {
     } else if ((b.statusLabel === 'currently reading' || b.statusLabel === 'rereading') && b.startJournalEntryId) {
       dateHtml = `<a data-method="get" href="/edit-journal-entry-from-book?book_id=${id}&amp;journal_entry_id=${b.startJournalEntryId}"><p>Started ${b.startedLabel || 'Nov 21, 2026'}</p></a>`;
     }
-    return `<!DOCTYPE html><html><head><title>${b.title} | The StoryGraph</title><meta name="csrf-token" content="${csrfToken}"></head><body>
+    return `<!DOCTYPE html><html><head><title>${b.title} | The StoryGraph</title><meta name="csrf-token" content="${csrfToken}"><meta property="og:image" content="https://cdn.thestorygraph.com/og-${id}"></head><body>
+      <div class="book-cover"><img alt="${b.title}" src="https://cdn.thestorygraph.com/cover-${id}"></div>
       <h3>${b.title}</h3>
       <button class="read-status-label">${b.statusLabel}</button>
       ${dateHtml}
