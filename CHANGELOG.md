@@ -2,6 +2,21 @@
 
 All notable changes to **StoryGraph Sync for CrossPoint** are documented in this file.
 
+## [v1.0.5] - 2026-12-04
+
+### Added
+- **Growing Read Bookcase (Compact Real Covers):** Finished books under **Read** arrange into a growing full-width wooden bookcase using your real StoryGraph front covers (`8` per shelf on desktop, `4` on phones), with clothbound title covers for books without cover art, a minimalist potted plant accent while shelves have room to grow, hover title/author/date tooltips, click-to-pull-out full detail cards (with `✕` to return a book to the shelf), and `48`-book **Show more / Show all** pagination for large libraries.
+- **Did Not Finish section & DNF filter tab:** Dedicated collapsible **Did Not Finish** section in the main list and matching **DNF** filter tab so abandoned books stay organized cleanly apart from **Currently Reading**.
+- **Posted ✓ quote tracking & shelf sync indicator:** Standalone quotes posted to StoryGraph persist in `postedClipIds` (`storygraph-map.json`), update buttons to **Posted ✓**, confirm the posted date in the status banner, and display an amber indicator dot on Shelf covers that need syncing.
+- **Documentation previews:** Added metadata-stripped UI screenshots ([docs/bookshelf-preview.png](docs/bookshelf-preview.png), [docs/account-settings-preview.png](docs/account-settings-preview.png)) side-by-side in `README.md`.
+
+### Changed
+- **Account Settings pill & quick UX improvements:** Clicking the header status pill toggles **Account Settings** (auto-collapsing on **Verify Session** success and auto-opening with a red **Session expired** pill on HTTP `401`/`403`/`503`), added an inline **Clear search** / **Show all books** reset button on empty filter states, relabeled the batch pull button to **Pull Status & Covers**, updated **CrossInk 2.0.0** compatibility notes, and added a Quick FAQ table to `README.md`.
+
+### Fixed
+- **Standalone Quote Posts:** Fixed the `/update-progress-with-note` payload used when posting standalone quotes from `/My Clippings.txt` so entries reliably appear in StoryGraph's **Reading Journal**.
+- **DNF Classification:** Fixed `classifyBookRow` so `did-not-finish` books no longer group inside **Currently Reading**.
+
 ## [v1.0.4] - 2026-12-02
 
 ### Added

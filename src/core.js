@@ -563,7 +563,9 @@
 
   function classifyBookRow(row) {
     if (!row || !row.mapping || !row.mapping.bookId) return 'unlinked';
-    return row.mapping.status === 'read' ? 'read' : 'reading';
+    if (row.mapping.status === 'read') return 'read';
+    if (row.mapping.status === 'did-not-finish') return 'dnf';
+    return 'reading';
   }
 
   // Unsynced journal sessions (row.unsyncedJournalCount) count as pending even when % is unchanged.
@@ -608,6 +610,7 @@
       if (filter === 'reading' && classifyBookRow(r) !== 'reading') return false;
       if (filter === 'needs-sync' && !isRowNeedsSync(r)) return false;
       if (filter === 'read' && classifyBookRow(r) !== 'read') return false;
+      if (filter === 'dnf' && classifyBookRow(r) !== 'dnf') return false;
       if (filter === 'unlinked' && classifyBookRow(r) !== 'unlinked') return false;
       if (q) {
         const hay = `${r.title || ''} ${r.author || ''} ${r.sdPath || ''}`.toLowerCase();
@@ -622,7 +625,8 @@
       const cls = classifyBookRow(r);
       if (cls === 'reading') return 2;
       if (cls === 'unlinked') return 3;
-      return 4;
+      if (cls === 'read') return 4;
+      return 5;
     };
 
     return list.slice().sort((a, b) => {
@@ -642,6 +646,52 @@
       if (timeDiff !== 0) return timeDiff;
       return String(a.title || '').localeCompare(String(b.title || ''), undefined, { sensitivity: 'base' });
     });
+  }
+
+  const SPINE_PALETTE = [
+    { bg: '#7c2d12', accent: '#5a1e0a', text: '#fef3c7', foil: '#f3d078' },
+    { bg: '#1e3a5f', accent: '#142843', text: '#f1f5f9', foil: '#e2c275' },
+    { bg: '#1e4d3b', accent: '#133528', text: '#ecfdf5', foil: '#e7c97f' },
+    { bg: '#581c45', accent: '#3d1130', text: '#fdf2f8', foil: '#eccb82' },
+    { bg: '#3f3f46', accent: '#27272a', text: '#f4f4f5', foil: '#d4b46a' },
+    { bg: '#8a4b20', accent: '#623313', text: '#fef3c7', foil: '#f6d98e' },
+    { bg: '#155e75', accent: '#0e4152', text: '#ecfeff', foil: '#e6ca83' },
+    { bg: '#4c1d95', accent: '#35126b', text: '#f5f3ff', foil: '#e8cb86' },
+    { bg: '#7f1d1d', accent: '#581212', text: '#fef2f2', foil: '#eccb80' },
+    { bg: '#365314', accent: '#23370c', text: '#f7fee7', foil: '#dfc27a' },
+    { bg: '#92400e', accent: '#682c07', text: '#fffbeb', foil: '#fde68a' },
+    { bg: '#334155', accent: '#1e293b', text: '#f8fafc', foil: '#cbd5e1' }
+  ];
+
+  /**
+   * Deterministically compute tactile book-spine styling from a book row.
+   */
+  function computeBookSpineStyle(row) {
+    const seedStr = String((row && (row.bookId || row.key || row.sdPath || row.title)) || 'book');
+    let h = 2166136261;
+    for (let i = 0; i < seedStr.length; i++) {
+      h ^= seedStr.charCodeAt(i);
+      h = Math.imul(h, 16777619) >>> 0;
+    }
+    const swatch = SPINE_PALETTE[h % SPINE_PALETTE.length];
+    const totalPages = row && Number(row.totalPages) > 0 ? Number(row.totalPages) : 0;
+    const widthSteps = [28, 30, 32, 34, 36, 38];
+    let width = widthSteps[(h >>> 4) % widthSteps.length];
+    if (totalPages >= 550) width = 38;
+    else if (totalPages >= 400) width = 36;
+    else if (totalPages >= 260) width = 32;
+    else if (totalPages > 0 && totalPages < 180) width = 28;
+    const height = 114 + (((h >>> 8) % 6) * 4);
+    const variant = (h >>> 12) % 3;
+    return {
+      bg: swatch.bg,
+      accent: swatch.accent,
+      text: swatch.text,
+      foil: swatch.foil,
+      width,
+      height,
+      variant
+    };
   }
 
   function localIsoDateFromTs(tsSec) {
@@ -3265,6 +3315,7 @@
       isRowNeedsSync,
       isRowNeedsDateSync,
       filterAndSortBookRows,
+      computeBookSpineStyle,
       localIsoDateFromTs,
       parseStoryGraphJournalDate,
       parseStoryGraphJournalPage,

@@ -1106,6 +1106,34 @@ async function runTests() {
       sg.filterAndSortBookRows(uiRowsSample, { filter: 'all', sort: 'progress' }).map((r) => r.key),
       ['/read.epub', '/needssync.epub', '/uptodate.epub', '/unlinked.epub']
     );
+    const dnfRowSample = {
+      key: '/dnf.epub',
+      sdPath: '/dnf.epub',
+      title: 'Delta DNF',
+      author: 'Author E',
+      devicePercent: 30,
+      lastReadTs: 1794100000,
+      mapping: { bookId: 'b-dnf', status: 'did-not-finish', lastSyncedPercent: 30 }
+    };
+    assert.equal(sg.classifyBookRow(dnfRowSample), 'dnf');
+    assert.deepEqual(
+      sg.filterAndSortBookRows([...uiRowsSample, dnfRowSample], { filter: 'reading' }).map((r) => r.key),
+      ['/needssync.epub', '/uptodate.epub']
+    );
+    assert.deepEqual(
+      sg.filterAndSortBookRows([...uiRowsSample, dnfRowSample], { filter: 'dnf' }).map((r) => r.key),
+      ['/dnf.epub']
+    );
+
+    const spThin = sg.computeBookSpineStyle({ key: '/a.epub', bookId: 'b-thin', title: 'Thin Book', totalPages: 120 });
+    const spThick = sg.computeBookSpineStyle({ key: '/a.epub', bookId: 'b-thick', title: 'Thick Book', totalPages: 640 });
+    const spSame = sg.computeBookSpineStyle({ key: '/a.epub', bookId: 'b-thin', title: 'Thin Book', totalPages: 120 });
+    assert.deepEqual(spThin, spSame, 'computeBookSpineStyle must be deterministic');
+    assert.equal(spThin.width, 28);
+    assert.equal(spThick.width, 38);
+    assert.ok(spThin.height >= 114 && spThin.height <= 136);
+    assert.ok(spThin.bg.startsWith('#') && spThin.foil.startsWith('#'));
+    assert.ok([0, 1, 2].includes(spThin.variant));
 
     // 7c. Per-day reading history, StoryGraph journal parser & CrossPoint Sync import helpers
     assert.equal(sg.parseStoryGraphJournalDate('2 January 2025 Edit'), '2025-01-02');
@@ -4940,8 +4968,16 @@ async function runTests() {
     await syncDismissBtn.trigger('click');
     const standalonePosted = sgState.posts.find((p) => p.path === '/update-progress-with-note' && p.bid === 'book-daily-laws');
     assert.ok(
-      standalonePosted && String(standalonePosted.note || '').includes('> “First real highlight from Sample Non-Fiction A.”'),
-      'Case 19b: Standalone Post must submit formatted quote to StoryGraph journal'
+      standalonePosted &&
+        /^\d{4}-\d{2}-\d{2}$/.test(String(standalonePosted.date || '')) &&
+        standalonePosted.bookNumOfPages === 464 &&
+        String(standalonePosted.returnTo || '').includes('/books/book-daily-laws') &&
+        String(standalonePosted.note || '').includes('> “First real highlight from Sample Non-Fiction A.”'),
+      `Case 19b: Standalone Post must submit valid date, page count, returnTo, and formatted quote to StoryGraph journal, got ${JSON.stringify(standalonePosted)}`
+    );
+    assert.ok(
+      sgState.books['book-daily-laws'].journalEntries.some((e) => e.date === standalonePosted.date && String(e.note || '').includes('First real highlight')),
+      'Case 19b: Standalone Post must actually create a StoryGraph Reading Journal entry'
     );
 
     // Case 20: Paused -> DNF option, hidden ⋯ options menu, and StoryGraph book covers (cards + search results)
@@ -5059,6 +5095,33 @@ async function runTests() {
     assert.ok(sgState.posts.some((p) => p.path === '/update-status.js' && p.bid === 'book-daily-stoic' && p.st === 'did-not-finish'));
     const dnfCard20 = booksListEl.querySelectorAll('.sg-book').find((el) => el.getAttribute('data-book-key') === pausedPath19);
     assert.ok(dnfCard20.textContent.includes('DNF'));
+    const dnfSec20 = booksListEl.querySelector('details[data-section="dnf"]');
+    const readingSec20 = booksListEl.querySelector('details[data-section="reading"]');
+    assert.ok(dnfSec20 && dnfSec20.open, 'Case 20a: Did Not Finish section must render and open when marking a book DNF');
+    assert.ok(
+      dnfSec20.querySelectorAll('.sg-book').some((el) => el.getAttribute('data-book-key') === pausedPath19),
+      'Case 20a: DNF book must move into details[data-section="dnf"]'
+    );
+    assert.ok(
+      !readingSec20 || !readingSec20.querySelectorAll('.sg-book').some((el) => el.getAttribute('data-book-key') === pausedPath19),
+      'Case 20a: DNF book must be removed from Currently Reading section'
+    );
+    assert.ok(headerStatsEl.textContent.includes('1 DNF'), 'Case 20a: Header stats must include 1 DNF');
+    const dnfTab20 = tabsEl.querySelector('button[data-filter="dnf"]');
+    const readingTab20 = tabsEl.querySelector('button[data-filter="reading"]');
+    const allTab20 = tabsEl.querySelector('button[data-filter="all"]');
+    assert.ok(dnfTab20 && dnfTab20.textContent === 'DNF (1)' && dnfTab20.style.display !== 'none', 'Case 20a: DNF filter tab must show DNF (1)');
+    await tabsEl.trigger('click', { target: readingTab20 });
+    assert.ok(
+      !booksListEl.querySelectorAll('.sg-book').some((el) => el.getAttribute('data-book-key') === pausedPath19),
+      'Case 20a: Reading filter tab must exclude DNF books'
+    );
+    await tabsEl.trigger('click', { target: dnfTab20 });
+    assert.ok(
+      booksListEl.querySelectorAll('.sg-book').some((el) => el.getAttribute('data-book-key') === pausedPath19),
+      'Case 20a: DNF filter tab must show DNF books'
+    );
+    await tabsEl.trigger('click', { target: allTab20 });
 
     // 20b. Book covers: placeholder initially, Verify Session populates Current Reads covers, Pull Status populates cover, Search shows cover thumbnails
     assert.equal(lawsCard20.querySelector('img.sg-cover-img'), null, 'Case 20b: Card without coverUrl must show monogram placeholder instead of img');
@@ -5163,6 +5226,141 @@ async function runTests() {
       const rawMap = virtualFiles.get('storygraph-map.json');
       return rawMap && JSON.parse(rawMap.toString('utf8')).prefs?.viewMode === 'shelf';
     }, 'Case 21: viewMode=shelf must persist to storygraph-map.json prefs');
+
+    // Case 22: Quick-win UX (clickable session pill, auto-collapse on Verify, auto-open + red pill on 401, empty-search Clear filter, Posted ✓ quotes)
+    const accDetails22 = mockContainer.querySelector('#sg-account-details');
+    assert.ok(accDetails22, 'Case 22: Expected #sg-account-details');
+    accDetails22.open = false;
+    await sessionPill.trigger('click', { target: sessionPill });
+    assert.equal(accDetails22.open, true, 'Case 22: Clicking #sg-session-pill must open Account Settings');
+    await verifyBtn.trigger('click');
+    await waitForLong(() => !wrapEl.classList.contains('sg-busy') && !verifyBtn.disabled, 'Case 22: Verify session auto-collapse');
+    await syncDismissBtn.trigger('click');
+    assert.equal(accDetails22.open, false, 'Case 22: Verify Session success must auto-collapse Account Settings');
+    assert.equal(sessionPill.textContent, 'Connected');
+
+    fetchToSdInterceptor = async () => ({ status: 401, bytes: 0, complete: false });
+    await verifyBtn.trigger('click');
+    await waitForLong(() => !wrapEl.classList.contains('sg-busy') && !verifyBtn.disabled, 'Case 22: HTTP 401 session expiry');
+    fetchToSdInterceptor = null;
+    await syncDismissBtn.trigger('click');
+    assert.equal(sessionPill.textContent, 'Session expired', 'Case 22: HTTP 401 must show Session expired pill');
+    assert.equal(sessionPill.classList.contains('sg-pill-err'), true, 'Case 22: HTTP 401 pill must have sg-pill-err class');
+    assert.equal(accDetails22.open, true, 'Case 22: HTTP 401 must auto-open Account Settings');
+
+    await verifyBtn.trigger('click');
+    await waitForLong(() => !wrapEl.classList.contains('sg-busy') && !verifyBtn.disabled, 'Case 22: Re-verify restores Connected');
+    await syncDismissBtn.trigger('click');
+    assert.equal(sessionPill.textContent, 'Connected');
+    assert.equal(accDetails22.open, false);
+
+    // Search with no match renders Clear search button and clicking it restores books
+    searchInput.value = 'zz-nonexistent-book-title-999';
+    await searchInput.trigger('input', { target: searchInput });
+    const resetFilterBtn22 = booksListEl.querySelector('button[data-empty-act="reset-filter"]');
+    assert.ok(resetFilterBtn22, 'Case 22: Empty search must render Clear search button');
+    await booksListEl.trigger('click', { target: resetFilterBtn22 });
+    assert.equal(searchInput.value, '', 'Case 22: Clear search must empty search input');
+    assert.ok(booksListEl.querySelectorAll('.sg-book').length > 0, 'Case 22: Clear search must restore book cards');
+
+    // Posted ✓ quote indicator persists in storygraph-map.json postedClipIds
+    let lawsCard22Open = booksListEl.querySelectorAll('.sg-book').find((el) => el.getAttribute('data-book-key') === lawsPath);
+    if (!lawsCard22Open.querySelector('button[data-act="post-quote"]')) {
+      const quotesBtn22 = lawsCard22Open.querySelectorAll('button').find((b) => b.getAttribute('data-act') === 'toggle-quotes');
+      assert.ok(quotesBtn22, 'Case 22: Expected Quotes button');
+      await booksListEl.trigger('click', { target: quotesBtn22 });
+      await waitForLong(() => !wrapEl.classList.contains('sg-busy') && !verifyBtn.disabled, 'Case 22: Open Quotes');
+      lawsCard22Open = booksListEl.querySelectorAll('.sg-book').find((el) => el.getAttribute('data-book-key') === lawsPath);
+    }
+    const postBtn22 = lawsCard22Open.querySelectorAll('button').find((b) => b.getAttribute('data-act') === 'post-quote');
+    assert.ok(postBtn22, 'Case 22: Expected Post quote button');
+    const clipId22 = postBtn22.getAttribute('data-cid');
+    await booksListEl.trigger('click', { target: postBtn22 });
+    await waitForLong(() => !wrapEl.classList.contains('sg-busy') && !verifyBtn.disabled, 'Case 22: Post quote finished');
+    await syncDismissBtn.trigger('click');
+    const lawsCard22Posted = booksListEl.querySelectorAll('.sg-book').find((el) => el.getAttribute('data-book-key') === lawsPath);
+    const postedBtn22 = lawsCard22Posted.querySelectorAll('button').find((b) => b.getAttribute('data-act') === 'post-quote' && b.getAttribute('data-cid') === clipId22);
+    assert.equal(postedBtn22?.textContent, 'Posted ✓', 'Case 22: Posted standalone quote button must update to Posted ✓');
+    assert.ok(
+      bannerEl.textContent.includes('under ') && bannerEl.textContent.includes('StoryGraph Reading Journal'),
+      `Case 22: Quote confirmation banner must include posted date and Reading Journal, got "${bannerEl.textContent}"`
+    );
+    const pullAllText22 = String(mockContainer.querySelector('#sg-pull-all')?.textContent || '');
+    assert.ok(pullAllText22.includes('Pull Status') && pullAllText22.includes('Covers'));
+    const mapAfterQuote22 = JSON.parse(virtualFiles.get('storygraph-map.json').toString('utf8'));
+    assert.ok(Array.isArray(mapAfterQuote22.books[lawsPath].postedClipIds) && mapAfterQuote22.books[lawsPath].postedClipIds.includes(clipId22), 'Case 22: postedClipIds must persist in storygraph-map.json');
+
+    // Case 23: Growing Read Spine Bookcase (standing spines, click to pull out, close button, Read filter, 48+ pagination)
+    const mapSeed23 = JSON.parse(virtualFiles.get('storygraph-map.json').toString('utf8'));
+    mapSeed23.books['/__staged__/sg-read-seed'] = {
+      bookId: 'seed-read-1',
+      title: 'The Meditations',
+      author: 'Marcus Aurelius',
+      status: 'read',
+      staged: true,
+      totalPages: 254,
+      lastSyncedPercent: 100
+    };
+    virtualFiles.set('storygraph-map.json', Buffer.from(JSON.stringify(mapSeed23, null, 2), 'utf8'));
+    await refreshBtn.trigger('click');
+    await waitForLong(() => !wrapEl.classList.contains('sg-busy') && !verifyBtn.disabled, 'Case 23: Seed read refresh');
+
+    const readSection23 = booksListEl.querySelectorAll('details.sg-section').find((el) => el.getAttribute('data-section') === 'read');
+    assert.ok(readSection23, 'Case 23: Expected Read section');
+    assert.ok(readSection23.querySelector('.sg-bookcase'), 'Case 23: Read section must render .sg-bookcase');
+    assert.ok(readSection23.querySelector('.sg-case-shelf'), 'Case 23: Read bookcase must render .sg-case-shelf');
+    assert.ok(readSection23.querySelector('.sg-case-plank'), 'Case 23: Read bookcase must render .sg-case-plank');
+    assert.ok(readSection23.querySelector('.sg-case-decor'), 'Case 23: Sparse Read shelf must render minimalist .sg-case-decor plant');
+    const firstSpineBtn23 = readSection23.querySelector('button[data-spine-key]');
+    assert.ok(firstSpineBtn23, 'Case 23: Expected compact bookcase tile button in Read bookcase');
+    assert.ok(firstSpineBtn23.querySelector('.sg-case-cover-fb'), 'Case 23: Expected clothbound cover fallback inside Read bookcase tile');
+    const spineKey23 = firstSpineBtn23.getAttribute('data-spine-key');
+    const spineCardBefore23 = readSection23.querySelectorAll('.sg-book').find((el) => el.getAttribute('data-book-key') === spineKey23);
+    assert.equal(spineCardBefore23.classList.contains('sg-spine-open'), false, 'Case 23: Spine must start closed on shelf');
+
+    await booksListEl.trigger('click', { target: firstSpineBtn23 });
+    const spineCardOpen23 = booksListEl.querySelectorAll('.sg-book').find((el) => el.getAttribute('data-book-key') === spineKey23);
+    assert.equal(spineCardOpen23.classList.contains('sg-spine-open'), true, 'Case 23: Clicking spine must pull out full card (.sg-spine-open)');
+
+    const spineCloseBtn23 = spineCardOpen23.querySelector('button[data-spine-close]');
+    assert.ok(spineCloseBtn23, 'Case 23: Open spine card must render close button');
+    await booksListEl.trigger('click', { target: spineCloseBtn23 });
+    const spineCardClosed23 = booksListEl.querySelectorAll('.sg-book').find((el) => el.getAttribute('data-book-key') === spineKey23);
+    assert.equal(spineCardClosed23.classList.contains('sg-spine-open'), false, 'Case 23: Clicking close button must put spine back on shelf');
+
+    const readTab23 = tabsEl.querySelectorAll('button').find((b) => b.getAttribute('data-filter') === 'read');
+    assert.ok(readTab23, 'Case 23: Expected Read filter tab');
+    await tabsEl.trigger('click', { target: readTab23 });
+    assert.ok(booksListEl.querySelector('.sg-shelf-grid'), 'Case 23: Read filter tab must render .sg-shelf-grid');
+    assert.ok(booksListEl.querySelector('.sg-bookcase'), 'Case 23: Read filter tab must use .sg-bookcase');
+
+    // Add 50 synthetic Read books to verify 48-book pagination and multi-shelf growth
+    const mapForBulk23 = JSON.parse(virtualFiles.get('storygraph-map.json').toString('utf8'));
+    for (let i = 1; i <= 50; i++) {
+      mapForBulk23.books[`/__staged__/sg-bulk-${i}`] = {
+        bookId: `bulk-read-${i}`,
+        title: `Archive Volume ${i}`,
+        author: `Author ${i}`,
+        status: 'read',
+        staged: true,
+        coverUrl: i === 1 ? 'https://cdn.thestorygraph.com/archive-vol-1.jpg' : undefined,
+        totalPages: 180 + (i % 6) * 80,
+        lastSyncedPercent: 100
+      };
+    }
+    virtualFiles.set('storygraph-map.json', Buffer.from(JSON.stringify(mapForBulk23, null, 2), 'utf8'));
+    await refreshBtn.trigger('click');
+    await waitForLong(() => !wrapEl.classList.contains('sg-busy') && !verifyBtn.disabled, 'Case 23: Bulk read refresh');
+
+    const initialSpines23 = booksListEl.querySelectorAll('.sg-spine');
+    assert.equal(initialSpines23.length, 48, 'Case 23: Initial Read bookcase view must paginate at 48 books');
+    assert.equal(booksListEl.querySelectorAll('.sg-case-shelf').length, 6, 'Case 23: 48 books must render 6 shelves of 8');
+    assert.ok(booksListEl.querySelector('.sg-case-cover-img'), 'Case 23: Expected real cover image inside Read bookcase when coverUrl is present');
+    const showMoreBtn23 = booksListEl.querySelector('button[data-read-more="page"]');
+    assert.ok(showMoreBtn23, 'Case 23: Expected Show more pagination button when >48 Read books exist');
+    await booksListEl.trigger('click', { target: showMoreBtn23 });
+    assert.ok(booksListEl.querySelectorAll('.sg-spine').length >= 51, 'Case 23: Show more must reveal remaining Read spines');
+    assert.equal(booksListEl.querySelector('button[data-read-more="page"]'), null, 'Case 23: Pagination bar must hide once all Read spines are visible');
   } finally {
     await new Promise((resolve) => server.close(resolve));
   }

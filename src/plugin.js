@@ -1,4 +1,4 @@
-// StoryGraph Sync — CrossPoint / CrossInk Browser Plugin (v1.0.4)
+// StoryGraph Sync — CrossPoint / CrossInk Browser Plugin (v1.0.5)
 // Subscribes to reader.exit / reader.session via device.json -> events.jsonl,
 // fetches StoryGraph HTML via api.fetchToSd(), and submits form updates via api.relay().
 (function () {
@@ -102,6 +102,7 @@
       isRowNeedsSync,
       isRowNeedsDateSync,
       filterAndSortBookRows,
+      computeBookSpineStyle,
       localIsoDateFromTs,
       parseStoryGraphJournalPage,
       buildJournalEntryUpdateBody,
@@ -178,6 +179,7 @@
     let sdBrowserError = '';
     let currentReads = [];
     let sessionVerified = false;
+    let sessionErrorState = false;
     let activeLinkKey = null;
     let searchResultsByKey = Object.create(null);
     const searchQueryByKey = Object.create(null);
@@ -200,7 +202,11 @@
     let activeFilter = 'all';
     let bookSearchQuery = '';
     let bookSort = 'smart';
-    const sectionOpenState = { unlinked: true, reading: true, read: null };
+    const READ_SPINES_PER_SHELF = 8;
+    const READ_BOOKCASE_PAGE_SIZE = 48;
+    let selectedSpineKey = null;
+    let readBookcaseLimit = READ_BOOKCASE_PAGE_SIZE;
+    const sectionOpenState = { unlinked: true, reading: true, read: null, dnf: null };
     const historyOpenByKey = Object.create(null);
     let clippingsCache = null;
     let clippingsError = '';
@@ -587,13 +593,13 @@
           const fetchRes = await api.fetchToSd(url, dest, headers);
           const st = fetchRes && typeof fetchRes.status === 'number' ? fetchRes.status : null;
           if (st === 401) {
-            sessionVerified = false;
-            updateCookieBadge();
+            markSessionExpired();
             const err = new Error('StoryGraph returned HTTP 401 (session expired). Re-paste your cookies.');
             err.status = 401;
             throw err;
           }
           if (st === 403 || st === 503) {
+            markSessionExpired();
             const err = new Error(`StoryGraph returned HTTP ${st} (possible Cloudflare block).`);
             err.status = st;
             throw err;
@@ -640,10 +646,11 @@
       const doc = parseHtmlDocument(html);
       const guards = detectHtmlGuards(doc, html);
       if (guards.cloudflareBlocked) {
+        markSessionExpired();
         throw new Error('Cloudflare challenge detected. Refresh your browser cookies (including cf_clearance).');
       }
       if (guards.redirectedToSignIn) {
-        sessionVerified = false;
+        markSessionExpired();
         throw new Error('StoryGraph session expired (sign-in page returned). Re-paste your cookies.');
       }
       return html;
@@ -1377,10 +1384,11 @@
       }
 
       if (cfMitigated || res.status === 403 || res.status === 503) {
+        markSessionExpired();
         throw new Error(`StoryGraph blocked POST (HTTP ${res.status}). Check cookies/Cloudflare.`);
       }
       if (res.status === 401 || location.includes('/users/sign_in')) {
-        sessionVerified = false;
+        markSessionExpired();
         throw new Error('StoryGraph session expired during POST. Re-paste your cookies.');
       }
       if (res.status === 422) {
@@ -1666,6 +1674,14 @@
       el.textContent = `Note preview: 21:05–21:38 · 33m read on ${lbl}`;
     }
 
+    function markSessionExpired() {
+      sessionVerified = false;
+      sessionErrorState = true;
+      updateCookieBadge();
+      const acc = $('#sg-account-details');
+      if (acc) acc.open = true;
+    }
+
     function updateCookieBadge() {
       const badge = $('#sg-cookie-badge');
       if (badge) badge.textContent = cookieSummaryText();
@@ -1673,18 +1689,22 @@
       const keys = Object.keys(cookieMap || {}).filter((k) => Boolean(cookieMap[k]));
       const hasSess = Boolean(cookieMap._storygraph_session);
       if (pill) {
-        if (!hasSess) {
+        if (sessionErrorState) {
+          pill.textContent = 'Session expired';
+          pill.className = 'sg-pill sg-pill-btn sg-pill-err';
+          pill.title = 'Session expired or blocked — click to update cookies';
+        } else if (!hasSess) {
           pill.textContent = keys.length > 0 ? 'Missing session' : 'No cookies';
-          pill.className = 'sg-pill sg-pill-unlinked';
-          pill.title = 'Expand Account Settings to paste StoryGraph cookies';
+          pill.className = 'sg-pill sg-pill-btn sg-pill-unlinked';
+          pill.title = 'Click to open Account Settings and paste StoryGraph cookies';
         } else if (sessionVerified) {
           pill.textContent = 'Connected';
-          pill.className = 'sg-pill sg-pill-done';
-          pill.title = 'StoryGraph session verified';
+          pill.className = 'sg-pill sg-pill-btn sg-pill-done';
+          pill.title = 'StoryGraph session verified — click to open Account Settings';
         } else {
           pill.textContent = 'Cookies saved';
-          pill.className = 'sg-pill sg-pill-muted';
-          pill.title = 'Click Verify Session in Account Settings to test';
+          pill.className = 'sg-pill sg-pill-btn sg-pill-muted';
+          pill.title = 'Click to open Account Settings and verify session';
         }
       }
       const hint = $('#sg-cookie-hint');
@@ -1712,15 +1732,17 @@
     }
 
     async function verifySession() {
-      return runExclusive('Checking StoryGraph session via /api/fetch...', async () => {
+      return runExclusive('Connecting to StoryGraph...', async () => {
         setSyncProgress(25, 'Connecting to StoryGraph...', 'active', 'Connecting');
         try {
           const html = await fetchStoryGraphHtml(BASE_URL + '/');
           const parsed = parseStoryGraphHomepage(html);
           if (!parsed.csrf) {
-            throw new Error('Logged in check did not find a Rails CSRF token.');
+            markSessionExpired();
+            throw new Error('StoryGraph did not recognize your login — copy fresh cookies from your browser and try again.');
           }
           sessionVerified = true;
+          sessionErrorState = false;
           currentReads = parsed.currentReads || [];
           let coverSaved = false;
           for (const cr of currentReads) {
@@ -1737,6 +1759,8 @@
               await saveMapData();
             } catch (_) {}
           }
+          const accDet = $('#sg-account-details');
+          if (accDet) accDet.open = false;
           updateCookieBadge();
           renderBooks();
           setSyncProgress(
@@ -1803,11 +1827,8 @@
       delete includeAudioByKey[row.key];
       delete searchResultsByKey[row.key];
       activeLinkKey = null;
-      if ((mapData.books[row.sdPath].status || 'currently-reading') === 'read') {
-        sectionOpenState.read = true;
-      } else {
-        sectionOpenState.reading = true;
-      }
+      const linkedCls = classifyBookRow({ mapping: mapData.books[row.sdPath] });
+      sectionOpenState[linkedCls] = true;
       flashKey = row.key;
       renderBooks({ scrollToKey: row.key, scrollBlock: 'center', forceScroll: true });
       renderSdBrowser();
@@ -2777,6 +2798,8 @@
             sectionOpenState.reading = true;
           } else {
             await saveMapData();
+            if (targetStatus === 'did-not-finish') sectionOpenState.dnf = true;
+            else if (targetStatus === 'currently-reading') sectionOpenState.reading = true;
           }
 
           flashKey = row.key;
@@ -2863,6 +2886,10 @@
       }
       const clip = (clippingsCache || []).find((c) => c && c.clipId === clipId);
       if (!clip) return;
+      if (Array.isArray(mapping.postedClipIds) && mapping.postedClipIds.includes(clipId)) {
+        const okAgain = await confirmAction('This highlight was already posted to StoryGraph. Post it again?');
+        if (!okAgain) return;
+      }
       await runExclusive(`Posting quote for "${row.title}"...`, async () => {
         try {
           setSyncProgress(25, `Posting quote for "${row.title}"...`, 'active', 'Posting');
@@ -2879,24 +2906,54 @@
             : basePct;
           const dateIso = clip.date || localIsoDateFromTs(Math.floor(Date.now() / 1000));
           const note = formatSessionJournalNote({ quotes: [clip.text] }, false, deviceLabel);
+          const lastPages =
+            pageInfo.lastReachedPages !== null && pageInfo.lastReachedPages !== undefined
+              ? pageInfo.lastReachedPages
+              : pageInfo.bookNumOfPages > 0
+                ? Math.round((basePct / 100) * pageInfo.bookNumOfPages)
+                : 0;
+          const lastPct =
+            pageInfo.lastReachedPercent !== null && pageInfo.lastReachedPercent !== undefined
+              ? pageInfo.lastReachedPercent
+              : basePct;
+          const body = buildDatedProgressFormBody({
+            bookId: pageInfo.bookId,
+            csrf: pageInfo.csrf,
+            date: dateIso,
+            progressValue,
+            progressType: usePages ? 'pages' : 'percentage',
+            bookNumOfPages: pageInfo.bookNumOfPages,
+            lastReachedPages: lastPages,
+            lastReachedPercent: lastPct,
+            note,
+            returnTo: activeBookUrl
+          });
           setSyncProgress(70, `Posting quote for "${row.title}"...`, 'active', 'Posting');
-          await postStoryGraphForm(
-            `${BASE_URL}/update-progress-with-note`,
-            buildDatedProgressFormBody({
-              bookId: pageInfo.bookId,
-              csrf: pageInfo.csrf,
-              usePages,
-              progressValue,
-              dateIso,
-              note
-            }),
-            activeBookUrl,
-            pageInfo.csrf
-          );
-          if (invalidateBookCleanupCache(mapping)) {
-            await saveMapData();
+          try {
+            await postStoryGraphForm(`${BASE_URL}/update-progress-with-note`, body, activeBookUrl, pageInfo.csrf, {
+              accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8'
+            });
+          } catch (err) {
+            if (isRelay502Error(err)) {
+              await sleepMs(150);
+              const jHtml = await fetchStoryGraphHtml(`${BASE_URL}/journal?book_id=${enc(pageInfo.bookId)}`);
+              const jParsed = parseStoryGraphJournalPage(jHtml);
+              const quoteSnippet = String(clip.text || '').trim().slice(0, 40);
+              const landed = (jParsed.entries || []).some(
+                (e) => e && e.date === dateIso && quoteSnippet && String(e.note || '').includes(quoteSnippet)
+              );
+              if (!landed) throw err;
+            } else {
+              throw err;
+            }
           }
-          const msg = `Posted highlight quote for "${row.title}" to StoryGraph journal.`;
+          invalidateBookCleanupCache(mapping);
+          if (!Array.isArray(mapping.postedClipIds)) mapping.postedClipIds = [];
+          if (!mapping.postedClipIds.includes(clipId)) mapping.postedClipIds.push(clipId);
+          await saveMapData();
+          renderBooks({ anchorKey: row.key });
+          const postedDateLabel = formatHumanDate(dateIso) || dateIso;
+          const msg = `Posted highlight quote for "${row.title}" under ${postedDateLabel} in StoryGraph Reading Journal.`;
           setSyncProgress(100, msg, 'done', 'Quote posted');
           setBanner(msg, 'ok');
         } catch (err) {
@@ -2925,6 +2982,7 @@
           if (res.changed) {
             await saveMapData();
             if (res.status === 'read') sectionOpenState.read = true;
+            else if (res.status === 'did-not-finish') sectionOpenState.dnf = true;
           }
           flashKey = row.key;
           renderBooks({ anchorKey: row.key });
@@ -3297,17 +3355,22 @@
       const rows = buildBookRows();
       const readingCount = rows.filter((r) => classifyBookRow(r) === 'reading').length;
       const readCount = rows.filter((r) => classifyBookRow(r) === 'read').length;
+      const dnfCount = rows.filter((r) => classifyBookRow(r) === 'dnf').length;
       const unlinkedCount = rows.filter((r) => classifyBookRow(r) === 'unlinked').length;
       const pendingCount = getPendingSyncRows(rows).length;
       const pendingDatesCount = getDateSyncCandidateRows(rows).length;
       if (statsEl) {
         const warn = outboxBytes >= OUTBOX_WARN_BYTES ? ' (near 4 KB cap!)' : '';
+        const showOutboxInHeader = outboxBytes >= Math.floor(OUTBOX_LIMIT_BYTES / 2);
         if (rows.length === 0) {
-          statsEl.textContent = `0 books · outbox ${outboxBytes}/${OUTBOX_LIMIT_BYTES} B${warn}`;
+          statsEl.textContent = showOutboxInHeader
+            ? `0 books · outbox ${outboxBytes}/${OUTBOX_LIMIT_BYTES} B${warn}`
+            : '0 books tracked yet';
         } else {
           const parts = [`${readingCount} reading`, `${readCount} read`];
+          if (dnfCount) parts.push(`${dnfCount} DNF`);
           if (unlinkedCount) parts.push(`${unlinkedCount} unlinked`);
-          parts.push(`outbox ${outboxBytes}/${OUTBOX_LIMIT_BYTES} B${warn}`);
+          if (showOutboxInHeader) parts.push(`outbox ${outboxBytes}/${OUTBOX_LIMIT_BYTES} B${warn}`);
           statsEl.textContent = parts.join(' · ');
         }
         statsEl.className = outboxBytes >= OUTBOX_WARN_BYTES ? 'sg-err' : 'sg-muted';
@@ -3341,6 +3404,7 @@
           reading: readingCount,
           'needs-sync': pendingCount,
           read: readCount,
+          dnf: dnfCount,
           unlinked: unlinkedCount
         };
         const labels = {
@@ -3348,6 +3412,7 @@
           reading: 'Reading',
           'needs-sync': 'Needs Sync',
           read: 'Read',
+          dnf: 'DNF',
           unlinked: 'Unlinked'
         };
         for (const tabBtn of tabsEl.querySelectorAll('button')) {
@@ -3357,6 +3422,9 @@
           tabBtn.textContent = `${labels[f]} (${counts[f] ?? 0})`;
           tabBtn.classList.toggle('sg-tab-active', isActive);
           tabBtn.setAttribute('aria-selected', isActive ? 'true' : 'false');
+          if (f === 'dnf' && tabBtn.style) {
+            tabBtn.style.display = dnfCount > 0 || activeFilter === 'dnf' ? '' : 'none';
+          }
         }
       }
       const setBtnDisabled = (btn, shouldDisable) => {
@@ -3372,6 +3440,10 @@
       const syncAllBtn = $('#sg-sync-all');
       if (syncAllBtn) {
         syncAllBtn.textContent = pendingCount > 0 ? `Sync All (${pendingCount})` : 'Sync All';
+        syncAllBtn.title =
+          pendingCount > 0
+            ? 'Sequentially sync all linked books with unsynced progress or journal sessions'
+            : 'All linked books are up to date';
         setBtnDisabled(syncAllBtn, pendingCount === 0);
       }
       const syncDatesBtn = $('#sg-sync-dates');
@@ -3407,7 +3479,7 @@
       }
     }
 
-    function renderBookCard(row) {
+    function renderBookCard(row, opts = {}) {
       const m = row.mapping;
       const syncedPct =
         m && m.lastSyncedPercent !== null && m.lastSyncedPercent !== undefined
@@ -3471,10 +3543,10 @@
           : '');
 
       const hasHint = Boolean(m && (folderHint === 'paused' || folderHint === 'did-not-finish') && m.status !== folderHint);
+      const needsAction = Boolean(m && (isRowNeedsSync(row) || (row.devicePercent === 100 && m.status !== 'read')));
       let actionsHtml = '';
       if (m) {
         const isOpen = activeLinkKey === row.key;
-        const needsAction = isRowNeedsSync(row) || (row.devicePercent === 100 && m.status !== 'read');
         const syncCls = needsAction ? 'sg-btn-sm sg-btn-primary' : 'sg-btn-sm';
         const syncLabel = needsAction ? 'Sync Now' : 'Re-sync';
         const syncTitle = needsAction
@@ -3825,15 +3897,22 @@
                     .join('') +
                   `</select></div>`
                 : `<div class="sg-muted" style="margin-bottom:6px">No pending sessions — click <strong>Post</strong> to add a highlight directly to your StoryGraph journal.</div>`;
+            const quotesHelpHtml =
+              `<div class="sg-muted" style="margin-bottom:4px">Quotes are saved as notes in your StoryGraph Reading Journal — click <strong>Open Journal ↗</strong> to view them.</div>`;
             const quoteRowsHtml = matchedQuotes
               .map((c) => {
                 const isAttached = Boolean(selectedSess && Array.isArray(selectedSess.quotes) && selectedSess.quotes.includes(c.text));
+                const isPosted = Boolean(m && Array.isArray(m.postedClipIds) && m.postedClipIds.includes(c.clipId));
                 const metaParts = [c.date ? formatHumanDate(c.date) : '', c.page ? `p. ${c.page}` : ''].filter(Boolean).join(' · ');
                 const preview = c.text.length > 180 ? c.text.slice(0, 177) + '…' : c.text;
                 const attachBtn = selectedSess
                   ? sgBtn(isAttached ? 'sg-btn-sm sg-btn-primary' : 'sg-btn-sm', `data-act="toggle-quote" data-key="${esc(row.key)}" data-cid="${esc(c.clipId)}"`, isAttached ? 'Attached ✓' : 'Attach')
                   : '';
-                const postBtn = sgBtn('sg-btn-sm sg-btn-ghost', `data-act="post-quote" data-key="${esc(row.key)}" data-cid="${esc(c.clipId)}" title="Post this highlight directly to StoryGraph Reading Journal"`, 'Post');
+                const postBtn = sgBtn(
+                  isPosted ? 'sg-btn-sm' : 'sg-btn-sm sg-btn-ghost',
+                  `data-act="post-quote" data-key="${esc(row.key)}" data-cid="${esc(c.clipId)}" title="${isPosted ? 'Already posted to StoryGraph Reading Journal — click to post again' : 'Post this highlight directly to StoryGraph Reading Journal'}"`,
+                  isPosted ? 'Posted ✓' : 'Post'
+                );
                 return (
                   `<div class="sg-quote-row">` +
                     `<div class="sg-quote-text">${metaParts ? `<div class="sg-muted">${esc(metaParts)}</div>` : ''}“${esc(preview.replace(/^[“"]+|[”"]+$/g, ''))}”</div>` +
@@ -3842,7 +3921,7 @@
                 );
               })
               .join('');
-            quotesBoxHtml = `<div class="sg-quotes-box">${targetSelectHtml}${quoteRowsHtml}</div>`;
+            quotesBoxHtml = `<div class="sg-quotes-box">${quotesHelpHtml}${targetSelectHtml}${quoteRowsHtml}</div>`;
           }
         }
         const journalLinkHtml = m
@@ -3909,14 +3988,51 @@
           ? `<a class="${coverWrapCls}" href="${BASE_URL}/books/${enc(m.bookId)}" target="_blank" rel="noopener noreferrer" title="Open ${esc(row.title)} on The StoryGraph">${coverInnerHtml}</a>`
           : `<div class="${coverWrapCls}">${coverInnerHtml}</div>`;
 
+      const asSpine = Boolean(opts && opts.asSpine);
+      const isSpineOpen =
+        asSpine && (selectedSpineKey === row.key || activeLinkKey === row.key || Boolean(historyOpenByKey[row.key]));
+      let spinePrefixHtml = '';
+      if (asSpine) {
+        const sp = computeBookSpineStyle(row);
+        const spineStyle = `--sp-bg:${sp.bg};--sp-accent:${sp.accent};--sp-fg:${sp.text};--sp-foil:${sp.foil}`;
+        const spineTip = `${row.title || 'Untitled'}${row.author ? ' — ' + row.author : ''}`;
+        const fbHtml =
+          `<span class="sg-case-cover-fb${coverUrl ? ' sg-cover-ph-hidden' : ''}">` +
+            `<span class="sg-case-fb-title">${esc(row.title)}</span>` +
+            (row.author ? `<span class="sg-case-fb-author">${esc(row.author)}</span>` : '') +
+          `</span>`;
+        const tileInnerHtml = coverUrl
+          ? `<img class="sg-case-cover-img" src="${esc(coverUrl)}" alt="${esc(row.title)} cover" loading="lazy" referrerpolicy="no-referrer" />${fbHtml}`
+          : fbHtml;
+        const peekMeta = [syncedPct !== '—' ? syncedPct : '100%', dateRange || 'Read'].filter(Boolean).join(' · ');
+        spinePrefixHtml =
+          `<button type="button" class="sg-spine${isSpineOpen ? ' sg-spine-active' : ''}${needsAction ? ' sg-spine-needs-sync' : ''}"` +
+            ` data-spine-key="${esc(row.key)}" aria-expanded="${isSpineOpen ? 'true' : 'false'}"` +
+            ` title="${esc(spineTip)}" style="${spineStyle}">` +
+            tileInnerHtml +
+          `</button>` +
+          `<div class="sg-spine-peek" aria-hidden="true">` +
+            `<div class="sg-peek-info">` +
+              `<div class="sg-peek-title">${esc(row.title)}</div>` +
+              (row.author ? `<div class="sg-peek-author">${esc(row.author)}</div>` : '') +
+              `<div class="sg-peek-meta">${esc(peekMeta)}</div>` +
+            `</div>` +
+          `</div>`;
+      }
+      const spineCloseHtml = asSpine
+        ? `<button type="button" class="sg-btn sg-btn-sm sg-btn-ghost sg-spine-close" data-spine-close="${esc(row.key)}" title="Put book back on shelf" aria-label="Close">✕</button>`
+        : '';
+
       return (
-        `<div class="sg-book${activeLinkKey === row.key ? ' sg-linking' : ''}${historyOpenByKey[row.key] ? ' sg-history-open' : ''}${hasHint ? ' sg-has-hint' : ''}${flashKey === row.key ? ' sg-flash' : ''}" data-book-key="${esc(row.key)}">` +
+        `<div class="sg-book${asSpine ? ' sg-spine-item' : ''}${isSpineOpen ? ' sg-spine-open' : ''}${activeLinkKey === row.key ? ' sg-linking' : ''}${historyOpenByKey[row.key] ? ' sg-history-open' : ''}${hasHint ? ' sg-has-hint' : ''}${needsAction ? ' sg-needs-sync' : ''}${flashKey === row.key ? ' sg-flash' : ''}" data-book-key="${esc(row.key)}">` +
+          spinePrefixHtml +
           `<div class="sg-book-top">` +
             `<div class="sg-cover-stage">${coverHtml}</div>` +
             `<div class="sg-shelf-plank" aria-hidden="true"></div>` +
             `<div class="sg-book-main">` +
               `<div class="sg-book-head">` +
                 `<div class="sg-book-title-wrap">${titleHtml} ${pill}${datesPill ? ' ' + datesPill : ''}${statusExtraPills ? ' ' + statusExtraPills : ''}</div>` +
+                spineCloseHtml +
               `</div>` +
               `<div class="sg-book-meta" title="${esc(metaTitle)}">${metaLine || esc(row.sdPath)}</div>` +
               footHtml +
@@ -3927,6 +4043,49 @@
           linkerHtml +
         `</div>`
       );
+    }
+
+    function renderCaseDecorHtml() {
+      return (
+        '<div class="sg-case-decor" aria-hidden="true" title="Room to grow">' +
+          '<svg viewBox="0 0 36 48" width="42" height="56" fill="none">' +
+            '<path d="M18 28c-1-8-8-14-13-13 1 7 7 12 13 13z" fill="#6e9a82"/>' +
+            '<path d="M18 28c1-10 8-17 13-15-1 8-7 13-13 15z" fill="#527d66"/>' +
+            '<path d="M18 28c-2-11-1-19 1-23 3 5 4 13-1 23z" fill="#82ad95"/>' +
+            '<path d="M10 29h16l-2.2 17H12.2L10 29z" fill="#c26d48"/>' +
+            '<rect x="8.5" y="26.5" width="19" height="4" rx="1.5" fill="#d4805a"/>' +
+          '</svg>' +
+        '</div>'
+      );
+    }
+
+    function renderReadBookcase(items) {
+      const total = items.length;
+      if (total === 0) return '';
+      const visibleCount = Math.min(total, readBookcaseLimit);
+      const visible = items.slice(0, visibleCount);
+      const shelves = [];
+      for (let i = 0; i < visible.length; i += READ_SPINES_PER_SHELF) {
+        const chunk = visible.slice(i, i + READ_SPINES_PER_SHELF);
+        const decorHtml = chunk.length < READ_SPINES_PER_SHELF ? renderCaseDecorHtml() : '';
+        shelves.push(
+          `<div class="sg-case-shelf">` +
+            `<div class="sg-case-row">${chunk.map((row) => renderBookCard(row, { asSpine: true })).join('')}${decorHtml}</div>` +
+            `<div class="sg-case-plank" aria-hidden="true"></div>` +
+          `</div>`
+        );
+      }
+      const moreHtml =
+        total > visibleCount
+          ? `<div class="sg-case-more">` +
+              `<span class="sg-muted">Showing ${visibleCount} of ${total} read books</span>` +
+              `<div class="sg-row">` +
+                `<button type="button" class="sg-btn sg-btn-sm" data-read-more="page">Show ${Math.min(READ_BOOKCASE_PAGE_SIZE, total - visibleCount)} more</button>` +
+                `<button type="button" class="sg-btn sg-btn-sm sg-btn-ghost" data-read-more="all">Show all (${total})</button>` +
+              `</div>` +
+            `</div>`
+          : '';
+      return shelves.join('') + moreHtml;
     }
 
     function findBookCardEl(listEl, key) {
@@ -4085,7 +4244,14 @@
 
       if (allRows.length === 0) {
         listEl.innerHTML =
-          '<p class="sg-muted">No reading events recorded yet. Open a book on your e-reader, read a few pages, and exit back to Home.</p>';
+          '<div class="sg-empty-card">' +
+            '<strong>Get started with StoryGraph Sync</strong>' +
+            '<div class="sg-muted">1. Connect your StoryGraph cookies in <strong>Account Settings</strong>.<br/>2. Open a book on your e-reader, read a few pages, and exit back to Home — or pick any existing book from your SD card below.<br/>3. Link the edition and click <strong>Sync All</strong>.</div>' +
+            '<div class="sg-row">' +
+              '<button type="button" class="sg-btn sg-btn-sm sg-btn-primary" data-empty-act="open-account">Open Account Settings</button>' +
+              '<button type="button" class="sg-btn sg-btn-sm" data-empty-act="open-sd">Browse SD Library</button>' +
+            '</div>' +
+          '</div>';
         linkerEnterKey = null;
         resultsEnterKey = null;
         flashKey = null;
@@ -4103,7 +4269,9 @@
         const msg = qTrim
           ? `No books match "${esc(qTrim)}".`
           : 'No books in this category.';
-        listEl.innerHTML = `<p class="sg-muted">${msg}</p>`;
+        listEl.innerHTML =
+          `<div class="sg-empty-card sg-empty-inline"><span class="sg-muted">${msg}</span>` +
+          `<button type="button" class="sg-btn sg-btn-sm" data-empty-act="reset-filter">${qTrim ? 'Clear search' : 'Show all books'}</button></div>`;
         linkerEnterKey = null;
         resultsEnterKey = null;
         flashKey = null;
@@ -4114,40 +4282,55 @@
         const readingRows = filtered.filter((r) => classifyBookRow(r) === 'reading');
         const unlinkedRows = filtered.filter((r) => classifyBookRow(r) === 'unlinked');
         const readRows = filtered.filter((r) => classifyBookRow(r) === 'read');
+        const dnfRows = filtered.filter((r) => classifyBookRow(r) === 'dnf');
         const unlinkedPriority = unlinkedRows.some((r) => r.staged);
+        const readSec = {
+          key: 'read',
+          label: 'Read',
+          items: readRows,
+          open: sectionOpenState.read === null ? (readingRows.length === 0 && unlinkedRows.length === 0) : Boolean(sectionOpenState.read)
+        };
+        const dnfSec = {
+          key: 'dnf',
+          label: 'Did Not Finish',
+          items: dnfRows,
+          open:
+            sectionOpenState.dnf === null
+              ? readingRows.length === 0 && unlinkedRows.length === 0 && readRows.length === 0
+              : Boolean(sectionOpenState.dnf)
+        };
         const sections = unlinkedPriority
           ? [
               { key: 'unlinked', label: 'Unlinked & From SD', items: unlinkedRows, open: sectionOpenState.unlinked !== false },
               { key: 'reading', label: 'Currently Reading', items: readingRows, open: sectionOpenState.reading !== false },
-              {
-                key: 'read',
-                label: 'Read',
-                items: readRows,
-                open: sectionOpenState.read === null ? (readingRows.length === 0 && unlinkedRows.length === 0) : Boolean(sectionOpenState.read)
-              }
+              readSec,
+              dnfSec
             ]
           : [
               { key: 'reading', label: 'Currently Reading', items: readingRows, open: sectionOpenState.reading !== false },
               { key: 'unlinked', label: 'Unlinked & From SD', items: unlinkedRows, open: sectionOpenState.unlinked !== false },
-              {
-                key: 'read',
-                label: 'Read',
-                items: readRows,
-                open: sectionOpenState.read === null ? (readingRows.length === 0 && unlinkedRows.length === 0) : Boolean(sectionOpenState.read)
-              }
+              readSec,
+              dnfSec
             ];
 
         listEl.innerHTML = sections
           .filter((s) => s.items.length > 0)
-          .map(
-            (s) =>
+          .map((s) => {
+            const isReadCase = s.key === 'read';
+            const bodyCls = isReadCase ? 'sg-section-body sg-bookcase' : 'sg-section-body';
+            const bodyHtml = isReadCase ? renderReadBookcase(s.items) : s.items.map(renderBookCard).join('');
+            return (
               `<details class="sg-section" data-section="${s.key}"${s.open ? ' open' : ''}>` +
                 `<summary class="sg-section-sum"><span class="sg-section-title">${s.label}</span><span class="sg-section-count">${s.items.length}</span></summary>` +
-                `<div class="sg-section-body">${s.items.map(renderBookCard).join('')}</div>` +
+                `<div class="${bodyCls}">${bodyHtml}</div>` +
               `</details>`
-          )
+            );
+          })
           .join('');
 
+        wireBookDetails(listEl);
+      } else if (activeFilter === 'read' && !bookSearchQuery.trim()) {
+        listEl.innerHTML = `<div class="sg-shelf-grid sg-bookcase">${renderReadBookcase(filtered)}</div>`;
         wireBookDetails(listEl);
       } else {
         listEl.innerHTML = `<div class="sg-shelf-grid">${filtered.map(renderBookCard).join('')}</div>`;
@@ -4390,7 +4573,7 @@
 
     container.innerHTML =
       '<style>' +
-      '.sg-wrap,.sg-sync-prog{--b:var(--border-color,#d1d5db);--a:var(--accent-color,#6e9a82);--ah:var(--accent-hover-color,#5a8c73);--m:var(--label-color,#6b7280);--c:var(--card-bg,#fff);--g:var(--bg,#f3f4f6);--f:var(--font-color,#1f2933);--t:var(--title-color,#111827);--s:var(--accent-soft,rgba(110,154,130,0.12));--shelf-top:#e8dfd1;--shelf-face:#d4c5ae;--shelf-edge:#bba78c;--shelf-shadow:rgba(28,25,23,0.16);font-size:0.93em;color:var(--f)}' +
+      '.sg-wrap,.sg-sync-prog{--b:var(--border-color,#d1d5db);--a:var(--accent-color,#6e9a82);--ah:var(--accent-hover-color,#5a8c73);--m:var(--label-color,#6b7280);--c:var(--card-bg,#fff);--g:var(--bg,#f3f4f6);--f:var(--font-color,#1f2933);--t:var(--title-color,#111827);--s:var(--accent-soft,rgba(110,154,130,0.12));--shelf-top:#e8dfd1;--shelf-face:#d4c5ae;--shelf-edge:#bba78c;--shelf-shadow:rgba(28,25,23,0.16);--case-wall:#ede4d6;--case-back:#f7f2ea;--case-trim:#c8b69b;font-size:0.93em;color:var(--f)}' +
       '.sg-wrap{display:flex;flex-direction:column;gap:10px}' +
       '.sg-wrap.sg-busy{opacity:0.88}' +
       '.sg-head{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px}' +
@@ -4484,38 +4667,73 @@
       '.sg-res-cover{width:36px;height:54px;object-fit:cover;border-radius:4px;border:1px solid var(--b);background:var(--c);flex-shrink:0}' +
       '.sg-view-shelf .sg-section-body,.sg-view-shelf .sg-shelf-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(156px,1fr));column-gap:0;row-gap:22px;padding:18px 10px 14px 10px;align-items:start;overflow:visible;background:linear-gradient(180deg,rgba(0,0,0,0.035) 0%,transparent 22px),var(--g)}' +
       '.sg-view-shelf .sg-shelf-grid{border:1px solid var(--b);border-radius:8px}' +
-      '.sg-view-shelf .sg-book:not(.sg-linking):not(.sg-history-open){border:none;border-radius:0;padding:0;background:transparent;gap:0;position:relative;z-index:1}' +
-      '.sg-view-shelf .sg-book:not(.sg-linking):not(.sg-history-open):hover,.sg-view-shelf .sg-book:not(.sg-linking):not(.sg-history-open):focus-within{z-index:20}' +
-      '.sg-view-shelf .sg-book:not(.sg-linking):not(.sg-history-open).sg-menu-open{z-index:40}' +
-      '.sg-view-shelf .sg-book:not(.sg-linking):not(.sg-history-open) .sg-book-top{display:grid;grid-template-columns:1fr;grid-template-rows:auto auto auto;gap:0;align-items:end}' +
-      '.sg-view-shelf .sg-book:not(.sg-linking):not(.sg-history-open) .sg-cover-stage{grid-column:1;grid-row:1;width:calc(100% - 24px);max-width:152px;height:auto;aspect-ratio:2 / 3;justify-self:center;z-index:2;transition:transform .28s cubic-bezier(.22,1,.36,1)}' +
-      '.sg-view-shelf .sg-book:not(.sg-linking):not(.sg-history-open):hover .sg-cover-stage,.sg-view-shelf .sg-book:not(.sg-linking):not(.sg-history-open):focus-within .sg-cover-stage,.sg-view-shelf .sg-book:not(.sg-linking):not(.sg-history-open).sg-menu-open .sg-cover-stage{transform:translateY(-7px)}' +
-      '.sg-view-shelf .sg-book:not(.sg-linking):not(.sg-history-open) .sg-cover-wrap{border-radius:2px 7px 7px 2px;border-color:rgba(0,0,0,0.14);box-shadow:0 1px 2px rgba(0,0,0,0.16),3px 6px 14px -3px rgba(0,0,0,0.26),0 6px 6px -5px rgba(0,0,0,0.34)}' +
-      '.sg-view-shelf .sg-book:not(.sg-linking):not(.sg-history-open):hover .sg-cover-wrap,.sg-view-shelf .sg-book:not(.sg-linking):not(.sg-history-open):focus-within .sg-cover-wrap,.sg-view-shelf .sg-book:not(.sg-linking):not(.sg-history-open).sg-menu-open .sg-cover-wrap{border-color:var(--a);box-shadow:0 16px 28px -6px rgba(0,0,0,0.34),0 4px 10px -2px rgba(0,0,0,0.18)}' +
-      '.sg-view-shelf .sg-book:not(.sg-linking):not(.sg-history-open) .sg-cover-ph{font-size:1.5em;letter-spacing:0.08em}' +
-      '.sg-view-shelf .sg-book:not(.sg-linking):not(.sg-history-open) .sg-shelf-plank{display:block;grid-column:1;grid-row:2;width:100%;height:12px;position:relative;z-index:1;background:linear-gradient(180deg,var(--shelf-top) 0px,var(--shelf-top) 3px,var(--shelf-face) 3px,var(--shelf-edge) 12px);border-top:1px solid rgba(255,255,255,0.32);box-shadow:0 5px 10px -3px var(--shelf-shadow),0 2px 4px -1px var(--shelf-shadow)}' +
-      '.sg-view-shelf .sg-book:not(.sg-linking):not(.sg-history-open) .sg-book-actions{grid-column:1;grid-row:1;align-self:end;justify-self:center;width:calc(100% - 24px);max-width:152px;z-index:4;box-sizing:border-box;padding:28px 8px 9px 8px;justify-content:center;flex-wrap:nowrap;gap:6px;border-radius:0 0 7px 2px;background:linear-gradient(to top,rgba(15,23,42,0.92) 0%,rgba(15,23,42,0.72) 62%,rgba(15,23,42,0) 100%);opacity:0;transform:translateY(8px);pointer-events:none;transition:opacity .22s cubic-bezier(.22,1,.36,1),transform .28s cubic-bezier(.22,1,.36,1)}' +
-      '.sg-view-shelf .sg-book:not(.sg-linking):not(.sg-history-open):hover .sg-book-actions,.sg-view-shelf .sg-book:not(.sg-linking):not(.sg-history-open):focus-within .sg-book-actions,.sg-view-shelf .sg-book:not(.sg-linking):not(.sg-history-open).sg-menu-open .sg-book-actions,.sg-view-shelf .sg-book:not(.sg-linking):not(.sg-history-open).sg-has-hint .sg-book-actions{opacity:1;transform:translateY(-7px);pointer-events:auto}' +
-      '.sg-view-shelf .sg-book:not(.sg-linking):not(.sg-history-open) .sg-book-actions>.sg-btn:not(.sg-btn-primary),.sg-view-shelf .sg-book:not(.sg-linking):not(.sg-history-open) .sg-book-actions .sg-menu-btn{background:rgba(255,255,255,0.2);border-color:rgba(255,255,255,0.38);color:#fff;backdrop-filter:blur(6px);-webkit-backdrop-filter:blur(6px)}' +
-      '.sg-view-shelf .sg-book:not(.sg-linking):not(.sg-history-open) .sg-book-actions>.sg-btn:not(.sg-btn-primary):hover:not(:disabled),.sg-view-shelf .sg-book:not(.sg-linking):not(.sg-history-open) .sg-book-actions .sg-menu-btn:hover:not(:disabled){background:rgba(255,255,255,0.32);border-color:#fff}' +
-      '.sg-view-shelf .sg-book:not(.sg-linking):not(.sg-history-open) .sg-book-actions .sg-menu-btn.sg-menu-hint{background:var(--a);border-color:#fff;color:#fff}' +
-      '.sg-view-shelf .sg-book:not(.sg-linking):not(.sg-history-open) .sg-book-main{grid-column:1;grid-row:3;padding:9px 10px 2px 10px;gap:4px}' +
-      '.sg-view-shelf .sg-book:not(.sg-linking):not(.sg-history-open) .sg-book-title-wrap{min-width:0;gap:4px;font-size:0.88em;line-height:1.3}' +
-      '.sg-view-shelf .sg-book:not(.sg-linking):not(.sg-history-open) .sg-book-link,.sg-view-shelf .sg-book:not(.sg-linking):not(.sg-history-open) .sg-book-name{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;width:100%;min-height:2.6em}' +
-      '.sg-view-shelf .sg-book:not(.sg-linking):not(.sg-history-open) .sg-pill{font-size:0.68em;padding:1px 6px}' +
-      '.sg-view-shelf .sg-book:not(.sg-linking):not(.sg-history-open) .sg-book-meta{font-size:0.78em;line-height:1.35;display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-height:1.35em}' +
-      '.sg-view-shelf .sg-book:not(.sg-linking):not(.sg-history-open) .sg-meta-extra{display:none}' +
-      '.sg-view-shelf .sg-book:not(.sg-linking):not(.sg-history-open) .sg-book-foot{gap:6px;margin-top:2px}' +
-      '.sg-view-shelf .sg-book:not(.sg-linking):not(.sg-history-open) .sg-progress{min-width:44px;height:5px}' +
-      '.sg-view-shelf .sg-book:not(.sg-linking):not(.sg-history-open) .sg-book-pct{font-size:0.76em}' +
-      '.sg-view-shelf .sg-book:not(.sg-linking):not(.sg-history-open) .sg-history{margin:4px 10px 0 10px;padding-top:5px}' +
-      '.sg-view-shelf .sg-book:not(.sg-linking):not(.sg-history-open) .sg-history-sum{font-size:0.75em;gap:4px;flex-wrap:nowrap}' +
-      '.sg-view-shelf .sg-book:not(.sg-linking):not(.sg-history-open) .sg-history-label{display:block;flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}' +
-      '.sg-view-shelf .sg-book:not(.sg-linking):not(.sg-history-open) .sg-history-label::before{content:"▸ History · ";font-size:1em}' +
-      '.sg-view-shelf .sg-book:not(.sg-linking):not(.sg-history-open) .sg-history-prefix,.sg-view-shelf .sg-book:not(.sg-linking):not(.sg-history-open) .sg-history-extra{display:none}' +
-      '.sg-view-shelf .sg-book.sg-flash:not(.sg-linking):not(.sg-history-open){animation:none}' +
-      '.sg-view-shelf .sg-book.sg-flash:not(.sg-linking):not(.sg-history-open) .sg-cover-wrap{animation:sg-flash 1.4s ease}' +
-      '.sg-view-shelf .sg-book.sg-linking,.sg-view-shelf .sg-book.sg-history-open{grid-column:1 / -1;margin:4px 10px;border:1px solid var(--a);border-radius:8px;padding:12px 14px;background:var(--c);box-shadow:0 6px 20px rgba(0,0,0,0.08)}' +
+      '.sg-bookcase,.sg-case-shelf,.sg-case-row{display:contents}' +
+      '.sg-case-plank,.sg-case-decor,.sg-spine,.sg-spine-peek,.sg-spine-close{display:none}' +
+      '.sg-case-more{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;padding:10px 12px;margin-top:4px;border-top:1px dashed var(--b);background:var(--c);border-radius:0 0 6px 6px}' +
+      '.sg-view-shelf .sg-section-body.sg-bookcase,.sg-view-shelf .sg-shelf-grid.sg-bookcase{display:flex;flex-direction:column;align-items:stretch;gap:0;padding:12px;background:var(--case-wall)}' +
+      '.sg-view-shelf .sg-case-shelf{display:flex;flex-direction:column;width:100%;box-sizing:border-box;background:linear-gradient(180deg,var(--case-back) 0%,var(--case-wall) 100%);border:2px solid var(--case-trim);border-bottom:none;box-shadow:inset 0 6px 14px -6px rgba(0,0,0,0.14);position:relative}' +
+      '.sg-view-shelf .sg-case-shelf:first-child{border-radius:6px 6px 0 0}' +
+      '.sg-view-shelf .sg-case-shelf:last-child{border-radius:0 0 6px 6px}' +
+      '.sg-view-shelf .sg-case-shelf:only-child{border-radius:6px}' +
+      '.sg-view-shelf .sg-case-shelf+.sg-case-shelf{border-top:none}' +
+      '.sg-view-shelf .sg-case-row{display:grid;grid-template-columns:repeat(8,minmax(0,1fr));column-gap:10px;row-gap:12px;align-items:end;justify-items:center;padding:16px 14px 0 14px;min-height:134px;box-sizing:border-box;width:100%;position:relative}' +
+      '.sg-view-shelf .sg-case-decor{display:flex;align-items:flex-end;justify-content:center;width:100%;opacity:0.94;pointer-events:none}' +
+      '.sg-view-shelf .sg-case-plank{display:block;width:100%;height:14px;position:relative;z-index:2;background:linear-gradient(180deg,var(--shelf-top) 0px,var(--shelf-top) 4px,var(--shelf-face) 4px,var(--shelf-edge) 14px);border-top:1px solid rgba(255,255,255,0.34);box-shadow:0 6px 12px -4px var(--shelf-shadow)}' +
+      '.sg-view-shelf .sg-book.sg-spine-item:not(.sg-spine-open){position:relative;width:100%;max-width:88px;border:none;border-radius:0;padding:0;margin:0;background:transparent;display:flex;flex-direction:column;align-items:center;gap:0}' +
+      '.sg-view-shelf .sg-book.sg-spine-item:not(.sg-spine-open):hover,.sg-view-shelf .sg-book.sg-spine-item:not(.sg-spine-open):focus-within{z-index:25}' +
+      '.sg-view-shelf .sg-book.sg-spine-item:not(.sg-spine-open)>.sg-book-top,.sg-view-shelf .sg-book.sg-spine-item:not(.sg-spine-open)>.sg-history,.sg-view-shelf .sg-book.sg-spine-item:not(.sg-spine-open)>.sg-linker{display:none}' +
+      '.sg-view-shelf .sg-spine{display:flex;width:100%;aspect-ratio:2 / 3;padding:0;box-sizing:border-box;border:1px solid rgba(0,0,0,0.18);border-radius:2px 6px 6px 2px;background:linear-gradient(145deg,var(--sp-bg),var(--sp-accent));color:var(--sp-fg);font:inherit;cursor:pointer;position:relative;overflow:hidden;box-shadow:0 1px 2px rgba(0,0,0,0.2),2px 5px 12px -2px rgba(0,0,0,0.34);transition:transform .22s cubic-bezier(.22,1,.36,1),box-shadow .22s ease,border-color .18s ease}' +
+      '.sg-view-shelf .sg-spine::after{content:"";position:absolute;inset:0;pointer-events:none;background:linear-gradient(90deg,rgba(255,255,255,0.22) 0%,rgba(255,255,255,0.06) 3px,rgba(0,0,0,0.18) 5px,rgba(255,255,255,0.08) 7px,transparent 12px)}' +
+      '.sg-view-shelf .sg-spine.sg-spine-needs-sync::before{content:"";position:absolute;top:5px;right:5px;width:9px;height:9px;border-radius:50%;background:#fbbf24;border:1.5px solid var(--c);box-shadow:0 1px 4px rgba(0,0,0,0.45);z-index:3;pointer-events:none}' +
+      '.sg-view-shelf .sg-spine:hover,.sg-view-shelf .sg-spine:focus-visible{transform:translateY(-6px);border-color:var(--a);box-shadow:0 14px 24px -5px rgba(0,0,0,0.38),0 4px 8px -2px rgba(0,0,0,0.2);outline:none}' +
+      '.sg-case-cover-img{width:100%;height:100%;object-fit:cover;display:block}' +
+      '.sg-case-cover-fb{display:flex;flex-direction:column;justify-content:center;align-items:center;gap:4px;width:100%;height:100%;padding:10px 7px;box-sizing:border-box;text-align:center;position:relative}' +
+      '.sg-case-cover-fb::before,.sg-case-cover-fb::after{content:"";position:absolute;left:8px;right:8px;height:1.5px;background:var(--sp-foil);opacity:0.55;pointer-events:none}' +
+      '.sg-case-cover-fb::before{top:7px}' +
+      '.sg-case-cover-fb::after{bottom:7px}' +
+      '.sg-case-fb-title{font-size:0.72em;font-weight:700;line-height:1.2;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden;word-break:break-word}' +
+      '.sg-case-fb-author{font-size:0.62em;opacity:0.84;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:100%}' +
+      '.sg-case-cover-fb.sg-cover-ph-hidden{display:none}' +
+      '.sg-view-shelf .sg-spine-peek{display:none;position:absolute;left:50%;bottom:calc(100% + 10px);transform:translateX(-50%);width:190px;padding:7px 10px;border-radius:8px;border:1px solid var(--b);background:var(--c);color:var(--f);box-shadow:0 12px 26px rgba(0,0,0,0.28);z-index:35;pointer-events:none;flex-direction:column;gap:2px}' +
+      '.sg-peek-info{min-width:0;display:flex;flex-direction:column;gap:2px;text-align:left}' +
+      '.sg-peek-title{font-size:0.8em;font-weight:600;color:var(--t);display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}' +
+      '.sg-peek-author,.sg-peek-meta{font-size:0.72em;color:var(--m);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}' +
+      '.sg-view-shelf .sg-book.sg-spine-item.sg-spine-open{grid-column:1 / -1;order:2;width:100%;box-sizing:border-box;margin:6px 0 10px 0;border:1px solid var(--a);border-radius:8px;padding:12px 14px;background:var(--c);box-shadow:0 10px 26px rgba(0,0,0,0.16);z-index:10}' +
+      '.sg-view-shelf .sg-book.sg-spine-item.sg-spine-open>.sg-spine,.sg-view-shelf .sg-book.sg-spine-item.sg-spine-open>.sg-spine-peek{display:none}' +
+      '.sg-view-shelf .sg-book.sg-spine-item.sg-spine-open .sg-spine-close{display:inline-flex;flex-shrink:0;margin-left:auto}' +
+      '.sg-view-shelf .sg-book:not(.sg-linking):not(.sg-history-open):not(.sg-spine-item){border:none;border-radius:0;padding:0;background:transparent;gap:0;position:relative;z-index:1}' +
+      '.sg-view-shelf .sg-book:not(.sg-linking):not(.sg-history-open):not(.sg-spine-item):hover,.sg-view-shelf .sg-book:not(.sg-linking):not(.sg-history-open):not(.sg-spine-item):focus-within{z-index:20}' +
+      '.sg-view-shelf .sg-book:not(.sg-linking):not(.sg-history-open):not(.sg-spine-item).sg-menu-open{z-index:40}' +
+      '.sg-view-shelf .sg-book:not(.sg-linking):not(.sg-history-open):not(.sg-spine-item) .sg-book-top{display:grid;grid-template-columns:1fr;grid-template-rows:auto auto auto;gap:0;align-items:end}' +
+      '.sg-view-shelf .sg-book:not(.sg-linking):not(.sg-history-open):not(.sg-spine-item) .sg-cover-stage{grid-column:1;grid-row:1;width:calc(100% - 24px);max-width:152px;height:auto;aspect-ratio:2 / 3;justify-self:center;z-index:2;transition:transform .28s cubic-bezier(.22,1,.36,1)}' +
+      '.sg-view-shelf .sg-book:not(.sg-linking):not(.sg-history-open):not(.sg-spine-item):hover .sg-cover-stage,.sg-view-shelf .sg-book:not(.sg-linking):not(.sg-history-open):not(.sg-spine-item):focus-within .sg-cover-stage,.sg-view-shelf .sg-book:not(.sg-linking):not(.sg-history-open):not(.sg-spine-item).sg-menu-open .sg-cover-stage{transform:translateY(-7px)}' +
+      '.sg-view-shelf .sg-book.sg-needs-sync:not(.sg-linking):not(.sg-history-open):not(.sg-spine-item) .sg-cover-stage::after{content:"";position:absolute;top:-4px;right:-4px;width:10px;height:10px;border-radius:50%;background:#d97706;border:2px solid var(--c);box-shadow:0 2px 6px rgba(0,0,0,0.35);z-index:5;pointer-events:none}' +
+      '.sg-view-shelf .sg-book:not(.sg-linking):not(.sg-history-open):not(.sg-spine-item) .sg-cover-wrap{border-radius:2px 7px 7px 2px;border-color:rgba(0,0,0,0.14);box-shadow:0 1px 2px rgba(0,0,0,0.16),3px 6px 14px -3px rgba(0,0,0,0.26),0 6px 6px -5px rgba(0,0,0,0.34)}' +
+      '.sg-view-shelf .sg-book:not(.sg-linking):not(.sg-history-open):not(.sg-spine-item):hover .sg-cover-wrap,.sg-view-shelf .sg-book:not(.sg-linking):not(.sg-history-open):not(.sg-spine-item):focus-within .sg-cover-wrap,.sg-view-shelf .sg-book:not(.sg-linking):not(.sg-history-open):not(.sg-spine-item).sg-menu-open .sg-cover-wrap{border-color:var(--a);box-shadow:0 16px 28px -6px rgba(0,0,0,0.34),0 4px 10px -2px rgba(0,0,0,0.18)}' +
+      '.sg-view-shelf .sg-book:not(.sg-linking):not(.sg-history-open):not(.sg-spine-item) .sg-cover-ph{font-size:1.5em;letter-spacing:0.08em}' +
+      '.sg-view-shelf .sg-book:not(.sg-linking):not(.sg-history-open):not(.sg-spine-item) .sg-shelf-plank{display:block;grid-column:1;grid-row:2;width:100%;height:12px;position:relative;z-index:1;background:linear-gradient(180deg,var(--shelf-top) 0px,var(--shelf-top) 3px,var(--shelf-face) 3px,var(--shelf-edge) 12px);border-top:1px solid rgba(255,255,255,0.32);box-shadow:0 5px 10px -3px var(--shelf-shadow),0 2px 4px -1px var(--shelf-shadow)}' +
+      '.sg-view-shelf .sg-book:not(.sg-linking):not(.sg-history-open):not(.sg-spine-item) .sg-book-actions{grid-column:1;grid-row:1;align-self:end;justify-self:center;width:calc(100% - 24px);max-width:152px;z-index:4;box-sizing:border-box;padding:28px 8px 9px 8px;justify-content:center;flex-wrap:nowrap;gap:6px;border-radius:0 0 7px 2px;background:linear-gradient(to top,rgba(15,23,42,0.92) 0%,rgba(15,23,42,0.72) 62%,rgba(15,23,42,0) 100%);opacity:0;transform:translateY(8px);pointer-events:none;transition:opacity .22s cubic-bezier(.22,1,.36,1),transform .28s cubic-bezier(.22,1,.36,1)}' +
+      '.sg-view-shelf .sg-book:not(.sg-linking):not(.sg-history-open):not(.sg-spine-item):hover .sg-book-actions,.sg-view-shelf .sg-book:not(.sg-linking):not(.sg-history-open):not(.sg-spine-item):focus-within .sg-book-actions,.sg-view-shelf .sg-book:not(.sg-linking):not(.sg-history-open):not(.sg-spine-item).sg-menu-open .sg-book-actions,.sg-view-shelf .sg-book:not(.sg-linking):not(.sg-history-open):not(.sg-spine-item).sg-has-hint .sg-book-actions{opacity:1;transform:translateY(-7px);pointer-events:auto}' +
+      '.sg-view-shelf .sg-book:not(.sg-linking):not(.sg-history-open):not(.sg-spine-item) .sg-book-actions>.sg-btn:not(.sg-btn-primary),.sg-view-shelf .sg-book:not(.sg-linking):not(.sg-history-open):not(.sg-spine-item) .sg-book-actions .sg-menu-btn{background:rgba(255,255,255,0.2);border-color:rgba(255,255,255,0.38);color:#fff;backdrop-filter:blur(6px);-webkit-backdrop-filter:blur(6px)}' +
+      '.sg-view-shelf .sg-book:not(.sg-linking):not(.sg-history-open):not(.sg-spine-item) .sg-book-actions>.sg-btn:not(.sg-btn-primary):hover:not(:disabled),.sg-view-shelf .sg-book:not(.sg-linking):not(.sg-history-open):not(.sg-spine-item) .sg-book-actions .sg-menu-btn:hover:not(:disabled){background:rgba(255,255,255,0.32);border-color:#fff}' +
+      '.sg-view-shelf .sg-book:not(.sg-linking):not(.sg-history-open):not(.sg-spine-item) .sg-book-actions .sg-menu-btn.sg-menu-hint{background:var(--a);border-color:#fff;color:#fff}' +
+      '.sg-view-shelf .sg-book:not(.sg-linking):not(.sg-history-open):not(.sg-spine-item) .sg-book-main{grid-column:1;grid-row:3;padding:9px 10px 2px 10px;gap:4px}' +
+      '.sg-view-shelf .sg-book:not(.sg-linking):not(.sg-history-open):not(.sg-spine-item) .sg-book-title-wrap{min-width:0;gap:4px;font-size:0.88em;line-height:1.3}' +
+      '.sg-view-shelf .sg-book:not(.sg-linking):not(.sg-history-open):not(.sg-spine-item) .sg-book-link,.sg-view-shelf .sg-book:not(.sg-linking):not(.sg-history-open):not(.sg-spine-item) .sg-book-name{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;width:100%;min-height:2.6em}' +
+      '.sg-view-shelf .sg-book:not(.sg-linking):not(.sg-history-open):not(.sg-spine-item) .sg-pill{font-size:0.68em;padding:1px 6px}' +
+      '.sg-view-shelf .sg-book:not(.sg-linking):not(.sg-history-open):not(.sg-spine-item) .sg-book-meta{font-size:0.78em;line-height:1.35;display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-height:1.35em}' +
+      '.sg-view-shelf .sg-book:not(.sg-linking):not(.sg-history-open):not(.sg-spine-item) .sg-meta-extra{display:none}' +
+      '.sg-view-shelf .sg-book:not(.sg-linking):not(.sg-history-open):not(.sg-spine-item) .sg-book-foot{gap:6px;margin-top:2px}' +
+      '.sg-view-shelf .sg-book:not(.sg-linking):not(.sg-history-open):not(.sg-spine-item) .sg-progress{min-width:44px;height:5px}' +
+      '.sg-view-shelf .sg-book:not(.sg-linking):not(.sg-history-open):not(.sg-spine-item) .sg-book-pct{font-size:0.76em}' +
+      '.sg-view-shelf .sg-book:not(.sg-linking):not(.sg-history-open):not(.sg-spine-item) .sg-history{margin:4px 10px 0 10px;padding-top:5px}' +
+      '.sg-view-shelf .sg-book:not(.sg-linking):not(.sg-history-open):not(.sg-spine-item) .sg-history-sum{font-size:0.75em;gap:4px;flex-wrap:nowrap}' +
+      '.sg-view-shelf .sg-book:not(.sg-linking):not(.sg-history-open):not(.sg-spine-item) .sg-history-label{display:block;flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}' +
+      '.sg-view-shelf .sg-book:not(.sg-linking):not(.sg-history-open):not(.sg-spine-item) .sg-history-label::before{content:"▸ History · ";font-size:1em}' +
+      '.sg-view-shelf .sg-book:not(.sg-linking):not(.sg-history-open):not(.sg-spine-item) .sg-history-prefix,.sg-view-shelf .sg-book:not(.sg-linking):not(.sg-history-open):not(.sg-spine-item) .sg-history-extra{display:none}' +
+      '.sg-view-shelf .sg-book.sg-flash:not(.sg-linking):not(.sg-history-open):not(.sg-spine-item){animation:none}' +
+      '.sg-view-shelf .sg-book.sg-flash:not(.sg-linking):not(.sg-history-open):not(.sg-spine-item) .sg-cover-wrap{animation:sg-flash 1.4s ease}' +
+      '.sg-view-shelf .sg-book.sg-linking:not(.sg-spine-item),.sg-view-shelf .sg-book.sg-history-open:not(.sg-spine-item){grid-column:1 / -1;margin:4px 10px;border:1px solid var(--a);border-radius:8px;padding:12px 14px;background:var(--c);box-shadow:0 6px 20px rgba(0,0,0,0.08)}' +
       '.sg-history{border-top:1px dashed var(--b);padding-top:7px;margin-top:2px}' +
       '.sg-history-sum{display:flex;justify-content:space-between;align-items:center;gap:8px;cursor:pointer;font-size:0.82em;font-weight:500;color:var(--m);list-style:none;user-select:none}' +
       '.sg-history-sum:hover{color:var(--f)}' +
@@ -4547,11 +4765,16 @@
       '.sg-results{display:flex;flex-direction:column;gap:6px;max-height:220px;overflow:auto}' +
       '.sg-res-row,.sg-sd-row{display:flex;justify-content:space-between;align-items:center;gap:8px;padding:8px 10px;border:1px solid var(--b);border-radius:6px;background:var(--g)}' +
       '.sg-pill{font-size:0.74em;font-weight:600;padding:2px 8px;border-radius:999px;border:1px solid transparent;white-space:nowrap}' +
+      '.sg-pill-btn{cursor:pointer;font-family:inherit;line-height:1.3;transition:filter .15s,border-color .15s}' +
+      '.sg-pill-btn:hover{filter:brightness(0.95);border-color:var(--a)}' +
       '.sg-pill-done{background:rgba(22,163,74,0.14);border-color:rgba(22,163,74,0.3);color:#15803d}' +
       '.sg-pill-pending{background:rgba(217,119,6,0.14);border-color:rgba(217,119,6,0.3);color:#b45309}' +
       '.sg-pill-ready{background:rgba(37,99,235,0.14);border-color:rgba(37,99,235,0.3);color:#1d4ed8}' +
       '.sg-pill-dates{background:rgba(37,99,235,0.1);border-color:rgba(37,99,235,0.28);color:#1d4ed8}' +
+      '.sg-pill-err{background:rgba(220,38,38,0.14);border-color:rgba(220,38,38,0.35);color:#b91c1c}' +
       '.sg-pill-unlinked,.sg-pill-muted{background:var(--s);border-color:var(--b);color:var(--m)}' +
+      '.sg-empty-card{display:flex;flex-direction:column;gap:8px;padding:14px 16px;border:1px dashed var(--b);border-radius:8px;background:var(--c);line-height:1.5}' +
+      '.sg-empty-inline{flex-direction:row;flex-wrap:wrap;align-items:center;justify-content:space-between;padding:10px 14px}' +
       '.sg-banner{padding:6px 10px;border-radius:6px;border:1px solid var(--b);background:var(--g);font-size:0.86em;transition:background-color .2s,border-color .2s}' +
       '.sg-banner.sg-ok{background:rgba(22,163,74,0.1);border-color:rgba(22,163,74,0.35)}' +
       '.sg-banner.sg-err{background:rgba(220,38,38,0.1);border-color:rgba(220,38,38,0.35)}' +
@@ -4604,13 +4827,15 @@
       '@keyframes sg-pop{from{opacity:0;transform:translateY(-4px) scale(0.96)}to{opacity:1;transform:translateY(0) scale(1)}}' +
       '@keyframes sg-flash{0%{border-color:var(--a);box-shadow:0 0 0 3px var(--s)}100%{border-color:var(--b);box-shadow:none}}' +
       '@keyframes sg-spin{to{transform:rotate(360deg)}}' +
-      '@media(hover:none),(pointer:coarse){.sg-view-shelf .sg-book:not(.sg-linking):not(.sg-history-open) .sg-book-actions{opacity:1;transform:none;pointer-events:auto}}' +
-      '@media(max-width:560px){.sg-toolbar-controls{flex-wrap:wrap;flex:1 1 100%}.sg-search-input{flex:1 1 100%;max-width:none}.sg-view-shelf .sg-section-body,.sg-view-shelf .sg-shelf-grid{grid-template-columns:repeat(2,minmax(0,1fr));padding:14px 6px 12px 6px}.sg-view-list .sg-book-top,.sg-view-shelf .sg-book.sg-linking .sg-book-top,.sg-view-shelf .sg-book.sg-history-open .sg-book-top{grid-template-columns:auto minmax(0,1fr)}.sg-view-list .sg-book-actions,.sg-view-shelf .sg-book.sg-linking .sg-book-actions,.sg-view-shelf .sg-book.sg-history-open .sg-book-actions{grid-column:2 / 3;margin-top:6px}}' +
-      '@media(prefers-reduced-motion:reduce){.sg-progress-fill,.sg-progress-synced,.sg-sync-prog,.sg-sync-card,.sg-sync-fill,.sg-banner,.sg-cover-stage,.sg-cover-wrap,.sg-book-actions{transition:none}.sg-sync-prog.active .sg-sync-fill::after,.sg-sync-prog.active .sg-sync-icon,.sg-enter,.sg-book.sg-expanding,.sg-history[open] .sg-history-list,.sg-flash,.sg-spinner,.sg-menu[open] .sg-menu-pop{animation:none}}' +
+      '@media(hover:hover){.sg-view-shelf .sg-book.sg-spine-item:not(.sg-spine-open):hover .sg-spine-peek,.sg-view-shelf .sg-book.sg-spine-item:not(.sg-spine-open):focus-within .sg-spine-peek{display:flex}}' +
+      '@media(hover:none),(pointer:coarse){.sg-view-shelf .sg-book:not(.sg-linking):not(.sg-history-open):not(.sg-spine-item) .sg-book-actions{opacity:1;transform:none;pointer-events:auto}}' +
+      '@media(max-width:560px){.sg-toolbar-controls{flex-wrap:wrap;flex:1 1 100%}.sg-search-input{flex:1 1 100%;max-width:none}.sg-view-shelf .sg-section-body:not(.sg-bookcase),.sg-view-shelf .sg-shelf-grid:not(.sg-bookcase){grid-template-columns:repeat(2,minmax(0,1fr));padding:14px 6px 12px 6px}.sg-view-shelf .sg-case-row{grid-template-columns:repeat(4,minmax(0,1fr));column-gap:8px;padding:12px 10px 0 10px;min-height:110px}.sg-view-list .sg-book-top,.sg-view-shelf .sg-book.sg-linking .sg-book-top,.sg-view-shelf .sg-book.sg-history-open .sg-book-top,.sg-view-shelf .sg-book.sg-spine-open .sg-book-top{grid-template-columns:auto minmax(0,1fr)}.sg-view-list .sg-book-actions,.sg-view-shelf .sg-book.sg-linking .sg-book-actions,.sg-view-shelf .sg-book.sg-history-open .sg-book-actions,.sg-view-shelf .sg-book.sg-spine-open .sg-book-actions{grid-column:2 / 3;margin-top:6px}}' +
+      '@media(prefers-reduced-motion:reduce){.sg-progress-fill,.sg-progress-synced,.sg-sync-prog,.sg-sync-card,.sg-sync-fill,.sg-banner,.sg-cover-stage,.sg-cover-wrap,.sg-book-actions,.sg-spine{transition:none}.sg-sync-prog.active .sg-sync-fill::after,.sg-sync-prog.active .sg-sync-icon,.sg-enter,.sg-book.sg-expanding,.sg-history[open] .sg-history-list,.sg-flash,.sg-spinner,.sg-menu[open] .sg-menu-pop{animation:none}}' +
       '@media(prefers-color-scheme:dark){' +
-      '.sg-wrap,.sg-sync-prog{--shelf-top:#443b33;--shelf-face:#302923;--shelf-edge:#211c18;--shelf-shadow:rgba(0,0,0,0.55)}' +
+      '.sg-wrap,.sg-sync-prog{--shelf-top:#443b33;--shelf-face:#302923;--shelf-edge:#211c18;--shelf-shadow:rgba(0,0,0,0.55);--case-wall:#29231d;--case-back:#1f1b17;--case-trim:#4d4237}' +
       '.sg-pill-done,.sg-ok{color:#4ade80}' +
       '.sg-pill-pending,.sg-warn{color:#fbbf24}' +
+      '.sg-view-shelf .sg-book.sg-needs-sync:not(.sg-linking):not(.sg-history-open):not(.sg-spine-item) .sg-cover-stage::after{background:#fbbf24}' +
       '.sg-pill-ready,.sg-pill-dates{color:#93c5fd}' +
       '.sg-progress-done,.sg-sync-prog.done .sg-sync-fill{background-color:#22c55e}' +
       '.sg-sync-prog.err .sg-sync-fill{background-color:#f87171}' +
@@ -4619,14 +4844,14 @@
       '.sg-sync-prog.done .sg-sync-icon{color:#4ade80}' +
       '.sg-sync-prog.err .sg-sync-icon{color:#f87171}' +
       '.sg-sync-prog.cancelled .sg-sync-icon{color:#fbbf24}' +
-      '.sg-err,.sg-btn-ghost.sg-btn-danger:hover:not(:disabled),.sg-menu-item.sg-btn-danger,.sg-menu-item.sg-btn-danger:hover:not(:disabled){color:#f87171}' +
+      '.sg-err,.sg-pill-err,.sg-btn-ghost.sg-btn-danger:hover:not(:disabled),.sg-menu-item.sg-btn-danger,.sg-menu-item.sg-btn-danger:hover:not(:disabled){color:#f87171}' +
       '.sg-menu-pop{box-shadow:0 12px 32px rgba(0,0,0,0.52),0 2px 8px rgba(0,0,0,0.3)}' +
       '}' +
       '</style>' +
       '<div class="sg-wrap">' +
         '<div class="sg-head">' +
           '<div>' +
-            '<div class="sg-head-title"><h2>StoryGraph Sync</h2><span id="sg-session-pill" class="sg-pill sg-pill-unlinked"></span></div>' +
+            '<div class="sg-head-title"><h2>StoryGraph Sync</h2><button type="button" id="sg-session-pill" class="sg-pill sg-pill-btn sg-pill-unlinked" aria-controls="sg-account-details"></button></div>' +
             '<div id="sg-header-stats" class="sg-muted">Loading...</div>' +
           '</div>' +
           '<div class="sg-row">' +
@@ -4691,7 +4916,7 @@
           '<details class="sg-details" id="sg-tools-details">' +
             '<summary>Tools &amp; Preferences <span id="sg-tools-badge" class="sg-muted" style="font-weight:400;margin-left:8px"></span></summary>' +
             '<div class="sg-row" style="margin-top:10px">' +
-              '<button type="button" class="sg-btn" id="sg-pull-all" title="Pull latest StoryGraph shelf status, progress, and dates for all linked books">Pull Status</button>' +
+              '<button type="button" class="sg-btn" id="sg-pull-all" title="Pull latest StoryGraph shelf status, progress, book covers, and dates for all linked books">Pull Status &amp; Covers</button>' +
               '<button type="button" class="sg-btn" id="sg-load-clippings" title="Load highlights from /My Clippings.txt on SD card">Load Clippings</button>' +
               '<button type="button" class="sg-btn" id="sg-clean-journals" title="Scan linked StoryGraph Reading Journals and remove bogus 0% or duplicate 100% entries">Clean Journals</button>' +
               '<button type="button" class="sg-btn" id="sg-compact" title="Shrink events.jsonl down to 1 latest snapshot per book (keeps outbox under 4 KB)">Compact Outbox</button>' +
@@ -4729,6 +4954,7 @@
             '<button type="button" class="sg-tab" data-filter="reading" role="tab" aria-selected="false">Reading</button>' +
             '<button type="button" class="sg-tab" data-filter="needs-sync" role="tab" aria-selected="false">Needs Sync</button>' +
             '<button type="button" class="sg-tab" data-filter="read" role="tab" aria-selected="false">Read</button>' +
+            '<button type="button" class="sg-tab" data-filter="dnf" role="tab" aria-selected="false" style="display:none">DNF</button>' +
             '<button type="button" class="sg-tab" data-filter="unlinked" role="tab" aria-selected="false">Unlinked</button>' +
           '</div>' +
           '<div class="sg-toolbar-controls">' +
@@ -4765,6 +4991,18 @@
         '</div>' +
       '</div>';
 
+    const sessionPillBtn = $('#sg-session-pill');
+    if (sessionPillBtn) {
+      sessionPillBtn.addEventListener('click', () => {
+        const acc = $('#sg-account-details');
+        if (!acc) return;
+        acc.open = !acc.open;
+        if (acc.open) {
+          const inp = $('#sg-cookie-input');
+          if (inp && typeof inp.focus === 'function') inp.focus();
+        }
+      });
+    }
     $('#sg-cookie-input').addEventListener('input', (e) => {
       const raw = e && e.target ? String(e.target.value || '') : '';
       const parsed = parseCookieHeader(raw);
@@ -4778,6 +5016,7 @@
         e.target.value = lsGet(LS_COOKIE_KEY, '');
       }
       sessionVerified = false;
+      sessionErrorState = false;
       updateCookieBadge();
     });
     $('#sg-cookie-toggle').addEventListener('click', (e) => {
@@ -4836,6 +5075,7 @@
       saveCookieMap({});
       $('#sg-cookie-input').value = '';
       sessionVerified = false;
+      sessionErrorState = false;
       updateCookieBadge();
       setBanner('Cleared stored StoryGraph cookies.', 'muted');
     });
@@ -5223,6 +5463,58 @@
     });
 
     booksListEl.addEventListener('click', async (e) => {
+      const spineBtn = e && e.target ? e.target.closest('button[data-spine-key]') : null;
+      if (spineBtn) {
+        const sk = spineBtn.getAttribute('data-spine-key');
+        if (sk) {
+          const closing = selectedSpineKey === sk;
+          selectedSpineKey = closing ? null : sk;
+          renderBooks(closing ? { anchorKey: sk } : { scrollToKey: sk, scrollBlock: 'center' });
+          if (!closing) {
+            const cardEl = findBookCardEl(booksListEl, sk);
+            if (cardEl && cardEl.classList) cardEl.classList.add('sg-expanding');
+          }
+        }
+        return;
+      }
+      const closeBtn = e && e.target ? e.target.closest('button[data-spine-close]') : null;
+      if (closeBtn) {
+        const sk = closeBtn.getAttribute('data-spine-close');
+        selectedSpineKey = null;
+        if (sk && activeLinkKey === sk) activeLinkKey = null;
+        if (sk && historyOpenByKey[sk]) delete historyOpenByKey[sk];
+        renderBooks(sk ? { anchorKey: sk } : {});
+        return;
+      }
+      const moreBtn = e && e.target ? e.target.closest('button[data-read-more]') : null;
+      if (moreBtn) {
+        const mode = moreBtn.getAttribute('data-read-more');
+        if (mode === 'all') readBookcaseLimit = Infinity;
+        else readBookcaseLimit += READ_BOOKCASE_PAGE_SIZE;
+        renderBooks();
+        return;
+      }
+      const emptyBtn = e && e.target ? e.target.closest('button[data-empty-act]') : null;
+      if (emptyBtn) {
+        const emptyAct = emptyBtn.getAttribute('data-empty-act');
+        if (emptyAct === 'open-account') {
+          const acc = $('#sg-account-details');
+          if (acc) acc.open = true;
+          const inp = $('#sg-cookie-input');
+          if (inp && typeof inp.focus === 'function') inp.focus();
+        } else if (emptyAct === 'open-sd') {
+          const sdDet = $('#sg-sd-details');
+          if (sdDet) sdDet.open = true;
+          if (!sdBrowserLoaded && !sdBrowserLoading) await loadSdFolder(sdBrowserPath);
+        } else if (emptyAct === 'reset-filter') {
+          bookSearchQuery = '';
+          const inp = $('#sg-book-search');
+          if (inp) inp.value = '';
+          activeFilter = 'all';
+          renderBooks();
+        }
+        return;
+      }
       const btn = e.target.closest('button[data-act]');
       if (!btn) return;
       const parentMenu = typeof btn.closest === 'function' ? btn.closest('details.sg-menu') : null;
@@ -5243,6 +5535,10 @@
           if (img.parentElement && img.parentElement.classList) img.parentElement.classList.add('sg-cover-empty');
           const ph = img.parentElement && img.parentElement.querySelector ? img.parentElement.querySelector('.sg-cover-ph') : null;
           if (ph && ph.classList) ph.classList.remove('sg-cover-ph-hidden');
+        } else if (img.classList.contains('sg-case-cover-img')) {
+          img.style.display = 'none';
+          const fb = img.parentElement && img.parentElement.querySelector ? img.parentElement.querySelector('.sg-case-cover-fb') : null;
+          if (fb && fb.classList) fb.classList.remove('sg-cover-ph-hidden');
         } else if (img.classList.contains('sg-res-cover')) {
           img.style.display = 'none';
         }

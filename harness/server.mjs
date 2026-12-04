@@ -784,8 +784,12 @@ export function createMockServer({ live = false } = {}) {
         );
         const val = Number(params.get('progress_number') || 0);
         const pType = params.get('progress_type') || 'percentage';
+        const bookNumOfPages = Number(params.get('book_num_of_pages') || 0);
+        const lastReachedPages = Number(params.get('last_reached_pages') || 0);
+        const lastReachedPercent = Number(params.get('last_reached_percent') || 0);
+        const returnTo = params.get('return_to') || '';
         const note = params.get('note') || '';
-        if (sgState.books[bid]) {
+        if (sgState.books[bid] && date) {
           const b = sgState.books[bid];
           let pct = val;
           let pgs = 0;
@@ -808,6 +812,10 @@ export function createMockServer({ live = false } = {}) {
           date,
           val,
           pType,
+          bookNumOfPages,
+          lastReachedPages,
+          lastReachedPercent,
+          returnTo,
           note,
           acceptEncoding
         });

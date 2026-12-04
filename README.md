@@ -2,16 +2,22 @@
 
 A CrossPoint / CrossInk SD-card plugin that syncs reading progress, per-session reading journals, and start/finish dates from your e-reader directly to **The StoryGraph** via the File Manager Web UI (`/files`).
 
-> **Tested Firmware:** **CrossInk 2.0.0 RC3** (XTEInk X4 Pro)  
+> **Tested Firmware:** **CrossInk 2.0.0** (XTEInk X4 Pro)  
 > **Compatibility:** **CrossPoint 2.0.0 RC / nightly** (`firmware_family: crosspoint`, `plugin_api >= 1`)
+
+| Bookshelf UI & Sections | Account Settings & Sync Controls |
+| :---: | :---: |
+| <img src="docs/bookshelf-preview.png" alt="StoryGraph Sync Bookshelf UI" width="400" /> | <img src="docs/account-settings-preview.png" alt="StoryGraph Sync Account Settings" width="400" /> |
 
 ## Features
 
-- **Per-session reading diary (`reading-history.json` v2):** Preserves each individual `reader.session` sitting (duration, local time-of-day range, start/end progress, midnight-spanning dates) with a persistent synchronization ledger (`sessionId → journalEntryId → syncStatus`), single-candidate interrupted-sync reconciliation, 1-click reversible **Skip** / **Restore** for accidental sittings, and **Journal Quotes** parsed on-demand from `/My Clippings.txt`. Firmware builds that only emit `reader.exit` gracefully record `progress_checkpoint` entries.
-- **Progress, status & dates:** Displays books in a **Bookshelf** grid by default with larger portrait covers (populated via **Verify Session**, edition search, sync, or **Pull Status**, with monogram fallback), hover-animated card actions (`Sync Now` / `Link Book` + `⋯` menu, always visible on touch devices), and a persisted **Shelf / List** toggle. Updates StoryGraph progress (pages or percentage), marks books as **Read**, **Paused**, **DNF** (also available from **Paused**), **Resume**, or **Start Reread** (with `/Read/`, `/Paused/`, and `/DNF/` SD folder hints), syncs start/finish dates while preserving earlier start dates already on StoryGraph, lets you **Change Edition** in-place without unlinking or losing reading history, and lets you **Pull Status** back from StoryGraph.
-- **Clean Journals & resilient fetching:** Repairs stray `100%` / `0%` StoryGraph journal entries while strictly preserving ledger-bound and note-bearing sessions; automatically retries transient `/api/fetch` errors with backoff (never reading stale SD cache on failure) and skips already-verified clean **Read** books via a local activity watermark.
-- **Browse SD Library & Session History Import:** Link older or already-finished books directly from your SD card, or import historical sessions from CrossPoint Sync exports, `reading-history.json`, or `events.jsonl`.
-- **Privacy-first storage:** StoryGraph session cookies stay strictly in browser `localStorage` and are never written to the microSD card.
+- **Visual Bookshelf UI (with Shelf & List views):** Displays active books on a responsive bookshelf with large StoryGraph book covers (and automatic monogram placeholders), hover-animated actions (`Sync Now` / `Link Book` + `⋯` menu, always accessible on touchscreens), and expandable full-width cards for reading history and linking across collapsible **Currently Reading**, **Unlinked & From SD**, **Read**, and **Did Not Finish** sections (with matching filter tabs, search, sort, and a persisted **Shelf / List** toggle).
+- **Growing Read Bookcase:** Finished books under **Read** line up in a full-width wooden bookcase using your real StoryGraph front covers (8 per shelf on desktop, 4 on phones, with clothbound title covers for coverless books and a minimalist potted plant accent while a shelf has room to grow), showing full title/author details on hover, pulling out into full cards on click (with `✕` to put a book back on the shelf), and paginating at 48 books (**Show more / Show all**) for large libraries.
+- **Automatic per-session reading diary:** Logs each individual reading sitting on your e-reader (time of day, sitting duration, and start → end progress) to StoryGraph's **Reading Journal**, with 1-click reversible **Skip / Restore** for accidental taps and safe interrupted-sync recovery.
+- **Progress, shelf statuses & reading dates:** Syncs percentage or page progress, marks books as **Read**, **Paused**, **DNF** (also available from **Paused**), **Resume**, or **Start Reread** (with `/Read/`, `/Paused/`, and `/DNF/` SD folder hints), aligns start/finish dates while preserving earlier dates on StoryGraph, lets you **Change Edition** in-place without losing history, and lets you **Pull Status** (and covers) back from StoryGraph.
+- **Highlights & Journal Quotes:** Loads your highlights from `/My Clippings.txt` on demand so you can **Attach** quotes to pending sessions or **Post** standalone quotes straight to a book's StoryGraph Reading Journal (with **Posted ✓** tracking).
+- **SD Library Browser, Journal Cleanup & History Import:** Add and link older/finished books directly from your SD card, repair stray `0%` or duplicate `100%` StoryGraph journal artifacts without touching genuine sessions, or import past reading history from CrossPoint Sync exports.
+- **Privacy-first credentials:** StoryGraph session cookies stay strictly in your browser's `localStorage` and are never written to the microSD card. Non-secret preferences (view mode, journal device label, toggles) persist on the SD card across IP changes and devices.
 
 ---
 
@@ -76,8 +82,8 @@ Because The StoryGraph does not offer a public API, the plugin signs requests us
 2. **Add older or already-finished books:** Expand **Browse SD Library**, navigate to a folder, and click **Add & Link**. Once linked, click **Mark Read** for finished books or leave them pre-linked for future sessions.
 3. **Sync progress & reading journal:**
    - Click **Sync Now** on one book or **Sync All** in the header to push all pending reading sessions, progress updates, **Read** completions, and start/finish dates. Multi-book batches (**Sync All**, **Sync Dates**, and **Clean Journals**) include a **Cancel** button on the progress dialog that stops cleanly after the current book finishes without leaving partial posts behind.
-   - Each sitting is recorded individually in StoryGraph's **Reading Journal** (e.g. `20:10–20:55 · 45m read on CrossPoint`), and accidental sittings can be hidden with **Skip** (or brought back with **Restore**) inside **Reading history** before syncing. Click **Quotes** inside **Reading history** (or **Load Clippings** under **Tools & Preferences**) to load `/My Clippings.txt`, **Attach** highlights onto pending sessions, or **Post** a quote directly to StoryGraph.
-   - Hover a book cover on the **Shelf** (or tap directly on touchscreens, or switch to **List** via the toolbar **Shelf / List** toggle) to reveal the card's primary action (**Sync Now** / **Link Book**) and `⋯` options menu, and click **Reading history** or **Link Book / Change Edition** to expand a card full-width. Open `⋯` on any linked book to **Change Edition** in-place without unlinking or losing `reading-history.json` sessions, change shelf status (**Mark Read**, **Pause**, **DNF** — available on active and **Paused** books, **Resume**, or **Start Reread**; moving books into `/Paused/` or `/DNF/` highlights `⋯` and the matching menu option while skipping confirmation), **Pull Status** (shelf status, progress, cover, and dates from StoryGraph), or **Unlink** (**Paused** and **DNF** books are automatically skipped during **Sync All**). Link/search results and book cards display StoryGraph book covers (`cdn.thestorygraph.com`).
+   - Each sitting is recorded individually in StoryGraph's **Reading Journal** (e.g. `20:10–20:55 · 45m read on CrossPoint`), and accidental sittings can be hidden with **Skip** (or brought back with **Restore**) inside **Reading history** before syncing. Click **Quotes** inside **Reading history** (or **Load Clippings** under **Tools & Preferences**) to load `/My Clippings.txt`, **Attach** highlights onto pending sessions, or **Post** standalone quotes straight into that book's StoryGraph Reading Journal (viewable via **Open Journal ↗**, marked **Posted ✓** once sent).
+   - Hover a book cover on the **Shelf** (or tap directly on touchscreens, or switch to **List** via the toolbar **Shelf / List** toggle) to reveal the card's primary action (**Sync Now** / **Link Book**) and `⋯` options menu, and click **History** or **Link Book / Change Edition** to smoothly expand a card full-width. Open `⋯` on any linked book to **Change Edition** in-place without unlinking or losing `reading-history.json` sessions, change shelf status (**Mark Read**, **Pause**, **DNF** — available on active and **Paused** books, moving books to the **Did Not Finish** section and **DNF** filter tab, **Resume**, or **Start Reread**; moving books into `/Paused/` or `/DNF/` highlights `⋯` and the matching menu option while skipping confirmation), **Pull Status** (shelf status, progress, cover, and dates from StoryGraph), or **Unlink** (**Paused** and **DNF** books are automatically skipped during **Sync All**). Link/search results and book cards display StoryGraph book covers (`cdn.thestorygraph.com`).
    - Use **Sync Dates** anytime to align start/finish dates for previously synced books.
    - Use **Clean Journals** (under **Tools & Preferences**, or **Clean Journal** inside any book's **Reading history** alongside **Open Journal ↗**) anytime to clean stray `0%` or un-ledgered duplicate `100%` journal artifacts while preserving all genuine reading sessions.
    - Use **Compact Outbox** (under **Tools & Preferences**, the one-click **Compact Now** alert banner that appears when `events.jsonl` reaches 3 KB, or **Auto-compact after Sync All**) to keep `events.jsonl` well under firmware's 4 KB outbox cap.
@@ -88,9 +94,19 @@ Because The StoryGraph does not offer a public API, the plugin signs requests us
 
 ---
 
-### 5. Troubleshooting
+### 5. Quick FAQ
 
-- **Cloudflare 403 / 503 or "session expired":** Make sure your desktop browser and e-reader are on the same network (no VPN mismatch), reload `app.thestorygraph.com` in your browser, copy a fresh `cookie` header (including `cf_clearance`), and click **Verify Session**.
+| Question | Answer |
+| --- | --- |
+| **Where do posted or attached Quotes show up?** | In the book's **Reading Journal** on StoryGraph (formatted as `> "..."` quote notes). Click **Open Journal ↗** inside that book's **History** panel to jump straight there. |
+| **How do I load book covers for books I already linked?** | Click **Verify Session** (updates covers for your Current Reads) or **Tools & Preferences → Pull Status & Covers** (fetches covers, statuses, and dates for all linked books). |
+| **What do `/Read/`, `/Paused/`, and `/DNF/` SD folders do?** | Moving a book into `/Read/` marks it **100% — Ready** (even after a `0%` cache reset); `/Paused/` and `/DNF/` highlight the `⋯` menu and matching status action while skipping extra prompts. |
+| **Why did my cookies disappear on another Wi-Fi network?** | Browser `localStorage` is tied to the hostname/IP. Use `http://crosspoint.local/files`, or use **Account Settings → Advanced & Backup → Export / Import Settings**. |
+| **Will Sync All overwrite Read, Paused, or DNF books?** | No. **Sync All** skips `Read`, `Paused`, `DNF`, and `0%` open-only resets, and preserves any earlier start date already recorded on StoryGraph. |
+
+### 6. Troubleshooting
+
+- **Cloudflare 403 / 503 or "Session expired":** Click the red **Session expired** pill (Account Settings opens automatically), make sure your browser and e-reader are on the same non-VPN network, reload `app.thestorygraph.com`, copy fresh cookies (including `cf_clearance`), and click **Verify Session**.
 - **No books appear after installing:** Make sure **Plugins** is enabled in device settings and you **rebooted once** after installing (firmware builds its event subscription table only at boot), then open and exit a book.
 - **Transient `/api/fetch` transport errors during batch operations:** The plugin automatically retries transient network/transport errors up to 2 times with backoff and caches verified-clean **Read** books to minimize consecutive TLS handshakes.
 
@@ -131,7 +147,9 @@ storygraph-sync/
 │   ├── server.mjs
 │   └── test.mjs
 ├── docs/
-│   └── architecture.md                  # Technical design & firmware plugin API notes
+│   ├── architecture.md                  # Technical design & firmware plugin API notes
+│   ├── bookshelf-preview.png            # Bookshelf UI screenshot (metadata-stripped)
+│   └── account-settings-preview.png     # Account Settings screenshot (metadata-stripped)
 └── LICENSE
 ```
 
