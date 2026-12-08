@@ -2,6 +2,26 @@
 
 All notable changes to **StoryGraph Sync for CrossPoint** are documented in this file.
 
+## [v1.1.0] - 2026-12-08
+
+### Added
+- **Standalone Reading Stats v2 & Synced StoryGraph Reading Goals:** Transferred **Reading Stats** outside Settings into a collapsible drawer directly above the bookshelf with KPI cards, 12-month activity chart, compact GitHub-style daily reading heatmap (`10px` squares with `Mon`/`Wed`/`Fri` weekday labels, `Jan`–`Dec` month headers, active-day summary, and `Less … More` legend), Time-of-Day distribution bar (`Morning` / `Afternoon` / `Evening` / `Night`), weighted reading speed (`pp/hr`), automatic & on-demand **StoryGraph Reading Goals Sync** (**Books**, **Pages**, **Hours** from `/profile/<username>` persisted to `storygraph-map.json`), and local manual book goals with ahead/behind pace.
+- **To Be Read (TBR) Shelf, Discovery & Batch Linking:** Dedicated **To Be Read** collapsible section, **To Be Read** filter tab, header TBR count, **To Be Read** / **Start Reading** `⋯` menu actions, `/To-Read/` (`/TBR/`) SD folder hints, **Fetch To-Read** shelf loader, inline To-Read Linker chips, 1-click **Quick Link**, and **Quick Link All (N)** batch linking when `>= 2` unlinked books match StoryGraph shelves.
+- **Standing 3D Hardcover Books & Page Controls:** Oblique 3D fore-edge and top-channel depth scaled to each book's page count across Shelf, Read Bookcase, and List views, manual **Set Pages** override (preserved across Pull Status), **Read Bookcase** year filter chips, **Author / Pages** sort modes, and **Fill Missing (N)** fast metadata fetch.
+- **Reading Pace/ETA & Finish Prompt:** Estimated reading time left (`~2h 15m left · pp/hr`) on active books and a **Rate / Review on StoryGraph ↗** shortcut surfaced on **Read** cards and inside the floating sync progress bar upon finishing a book.
+- **Backup, Export, Archiving & Storage Health:** Cookie-free **Backup SD (.json) / Restore SD (.json)**, formula-safe **Export Log (.csv)**, **Prune Skipped**, live `256 KB` **Storage** health meter, inline **SD Library** folder filter + **Hide linked**, and automatic (`>= 180 KB`) + manual (**Archive Old Years**) yearly history archiving (`reading-history-YYYY.json`) with lazy loading for Stats, CSV, and SD backups.
+- **Keyboard Shortcuts:** `/` focuses book search and `Esc` closes open modals, dropdown menus, or pulled-out bookcase cards.
+
+### Changed
+- **Header Settings Icon (⚙️) & 3-Tab Pop-Up Modal:** Moved **Account**, **Tools**, and **SD Library** into a clean centered modal (keeping **Reading Stats** directly on the main page), with header attention dot and clickable status pill.
+- **Documentation Previews:** Refreshed `README.md` with metadata-stripped screenshots ([docs/bookshelf-preview.png](docs/bookshelf-preview.png), [docs/reading-stats-preview.png](docs/reading-stats-preview.png), [docs/account-settings-preview.png](docs/account-settings-preview.png)).
+- **Core/UI Architecture Split (`core.js` + `plugin.js`):** Extracted `PLUGIN_CSS`, `renderCaseDecorHtml`, and `renderReadingStatsHtml` into `core.js`, reclaiming generous headroom under CrossInk's `256 KB` per-file upload limit (`core.js` ~179.8 KB, `plugin.js` ~216.9 KB).
+- **ESP32 & Data Resilience:** Serialized SD write queue (`enqueueSdWrite`), pre-write `256 KB` cap check, `{ ok: false }` validation, transient retry on local reads/writes, corrupt `reading-history.json` guard (pauses outbox drain), automatic `events.jsonl` draining to `1 B`, batched SD checkpoints every 5 books, adaptive compact JSON above `64 KB`, sequential startup reads, and document listener cleanup across remounts.
+
+### Fixed
+- **Read Bookcase `⋯` Dropdown Clipping:** Removed stacking-context isolation (`contain: layout style`) on `.sg-case-shelf` and elevated open shelf/section/card z-indices so `⋯` menus on middle bookcase rows never get buried behind lower shelves.
+- **Edition Page Count & To-Read Status Precedence:** Added non-reading `<p>` page-count fallback in `parseStoryGraphBookPage` and ensured `to-read` books classify cleanly into **To Be Read** without showing stale `Needs sync` pills at `0%`.
+
 ## [v1.0.5] - 2026-12-04
 
 ### Added

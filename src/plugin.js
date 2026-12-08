@@ -1,4 +1,4 @@
-// StoryGraph Sync — CrossPoint / CrossInk Browser Plugin (v1.0.5)
+// StoryGraph Sync — CrossPoint / CrossInk Browser Plugin (v1.1.0)
 // Subscribes to reader.exit / reader.session via device.json -> events.jsonl,
 // fetches StoryGraph HTML via api.fetchToSd(), and submits form updates via api.relay().
 (function () {
@@ -11,6 +11,8 @@
   const LS_JOURNAL_NOTES_KEY = 'sgSync.journalNotes';
   const LS_DEVICE_LABEL_KEY = 'sgSync.deviceLabel';
   const LS_VIEW_MODE_KEY = 'sgSync.viewMode';
+  const LS_SORT_KEY = 'sgSync.bookSort';
+  const VALID_SORTS = ['smart', 'recent', 'progress', 'title', 'pages-desc', 'pages-asc', 'author'];
   const MAP_FILE = 'storygraph-map.json';
   const HISTORY_FILE = 'reading-history.json';
   const EVENTS_FILE = 'events.jsonl';
@@ -75,6 +77,9 @@
       DEFAULT_DEVICE_LABEL,
       OUTBOX_LIMIT_BYTES,
       OUTBOX_WARN_BYTES,
+      PLUGIN_FILE_LIMIT_BYTES,
+      PLUGIN_FILE_WARN_BYTES,
+      HISTORY_ARCHIVE_THRESHOLD_BYTES,
       FETCH_RETRY_DELAYS_MS,
       CLEAN_JOURNALS_PACING_MS,
       isTransientFetchError,
@@ -102,6 +107,30 @@
       isRowNeedsSync,
       isRowNeedsDateSync,
       filterAndSortBookRows,
+      serializePluginJson,
+      getMissingMetaRows,
+      getRowFinishYear,
+      groupReadRowsByYear,
+      computeReadingStats,
+      formatByteSize,
+      computeBookReadingPace,
+      computeYearlyGoalProgress,
+      findCurrentReadSuggestion,
+      findAllCurrentReadMatches,
+      buildLibraryBackupPayload,
+      parseLibraryBackupPayload,
+      buildReadingLogCsv,
+      countSkippedSessions,
+      pruneSkippedSessions,
+      historyArchiveFilename,
+      countArchivableSessions,
+      planYearlyHistoryArchive,
+      mergeArchivedHistoryData,
+      PLUGIN_CSS,
+      renderCaseDecorHtml,
+      renderReadingStatsHtml,
+      resolveBookPageCount,
+      computeBookPageThickness,
       computeBookSpineStyle,
       localIsoDateFromTs,
       parseStoryGraphJournalPage,
@@ -143,6 +172,8 @@
       parseHtmlDocument,
       detectHtmlGuards,
       parseStoryGraphHomepage,
+      parseStoryGraphReadingGoals,
+      parseStoryGraphShelfPage,
       parseStoryGraphSearch,
       parseStoryGraphBookPage,
       normalizeCoverUrl,
@@ -171,13 +202,18 @@
     let outboxBytes = 0;
     let outboxRaw = '';
     let outboxBooks = new Map();
+    let backfillCache = null;
     let stagedBooks = new Map();
     let sdBrowserPath = '/';
     let sdBrowserEntries = [];
     let sdBrowserLoaded = false;
     let sdBrowserLoading = false;
     let sdBrowserError = '';
+    let sdFilterQuery = '';
+    let sdHideLinked = false;
     let currentReads = [];
+    let toReadBooks = [];
+    let homepageToReadUrl = '';
     let sessionVerified = false;
     let sessionErrorState = false;
     let activeLinkKey = null;
@@ -201,12 +237,29 @@
     let busyLock = false;
     let activeFilter = 'all';
     let bookSearchQuery = '';
-    let bookSort = 'smart';
+    const initSort = lsGet(LS_SORT_KEY, 'smart');
+    let bookSort = VALID_SORTS.includes(initSort) ? initSort : 'smart';
     const READ_SPINES_PER_SHELF = 8;
     const READ_BOOKCASE_PAGE_SIZE = 48;
     let selectedSpineKey = null;
     let readBookcaseLimit = READ_BOOKCASE_PAGE_SIZE;
-    const sectionOpenState = { unlinked: true, reading: true, read: null, dnf: null };
+    let readBookcaseYear = 'all';
+    let statsSelectedYear = '';
+    let yearlyGoals = {};
+    let storygraphProfileUrl = '';
+    let storygraphGoals = {};
+    let mapBytes = 0;
+    let historyBytes = 0;
+    let localLoadWarnings = [];
+    let sdWriteChain = Promise.resolve();
+    const loadedHistoryArchives = Object.create(null);
+    let archivingInProgress = false;
+    let settingsModalOpen = false;
+    let activeSettingsTab = 'account';
+    let lastSettingsTab = 'tools';
+    const SETTINGS_TABS = ['account', 'tools', 'sd'];
+    let cachedBookRows = null;
+    const sectionOpenState = { unlinked: true, reading: true, 'to-read': null, read: null, dnf: null };
     const historyOpenByKey = Object.create(null);
     let clippingsCache = null;
     let clippingsError = '';
@@ -241,19 +294,90 @@
         bookViewMode = p.viewMode;
         lsSet(LS_VIEW_MODE_KEY, bookViewMode);
       }
+      if (typeof p.bookSort === 'string' && VALID_SORTS.includes(p.bookSort)) {
+        bookSort = p.bookSort;
+        lsSet(LS_SORT_KEY, bookSort);
+      }
+      if (p.yearlyGoals && typeof p.yearlyGoals === 'object' && !Array.isArray(p.yearlyGoals)) {
+        const cleaned = {};
+        for (const [yr, gVal] of Object.entries(p.yearlyGoals)) {
+          const g = Math.floor(Number(gVal) || 0);
+          if (/^\d{4}$/.test(yr) && g > 0) cleaned[yr] = g;
+        }
+        yearlyGoals = cleaned;
+      }
+      if (typeof p.profileUrl === 'string' && p.profileUrl.includes('/profile/')) {
+        storygraphProfileUrl = p.profileUrl.trim();
+      }
+      if (p.storygraphGoals && typeof p.storygraphGoals === 'object' && !Array.isArray(p.storygraphGoals)) {
+        const cleanedSg = {};
+        for (const [yr, gObj] of Object.entries(p.storygraphGoals)) {
+          if (!/^\d{4}$/.test(yr) || !gObj || typeof gObj !== 'object') continue;
+          const entry = {};
+          for (const k of ['books', 'pages', 'hours']) {
+            const sub = gObj[k];
+            if (!sub || typeof sub !== 'object') continue;
+            const tgt = Number(sub.target);
+            const cur = Number(sub.current);
+            if (Number.isFinite(tgt) && tgt > 0 && Number.isFinite(cur) && cur >= 0) {
+              entry[k] = { current: cur, target: tgt };
+            }
+          }
+          if (Object.keys(entry).length > 0) {
+            if (typeof gObj.syncedAt === 'string' && gObj.syncedAt) entry.syncedAt = gObj.syncedAt;
+            cleanedSg[yr] = entry;
+          }
+        }
+        storygraphGoals = cleanedSg;
+      }
     }
 
     async function persistPrefsToSd() {
+      const cleanedGoals = {};
+      for (const [yr, gVal] of Object.entries(yearlyGoals || {})) {
+        const g = Math.floor(Number(gVal) || 0);
+        if (/^\d{4}$/.test(yr) && g > 0) cleanedGoals[yr] = g;
+      }
+      const cleanedSgGoals = {};
+      for (const [yr, gObj] of Object.entries(storygraphGoals || {})) {
+        if (!/^\d{4}$/.test(yr) || !gObj || typeof gObj !== 'object') continue;
+        const entry = {};
+        for (const k of ['books', 'pages', 'hours']) {
+          const sub = gObj[k];
+          if (sub && Number(sub.target) > 0 && Number(sub.current) >= 0) {
+            entry[k] = { current: Number(sub.current), target: Number(sub.target) };
+          }
+        }
+        if (Object.keys(entry).length > 0) {
+          if (gObj.syncedAt) entry.syncedAt = gObj.syncedAt;
+          cleanedSgGoals[yr] = entry;
+        }
+      }
       mapData.prefs = {
         deviceLabel: (deviceLabel || DEFAULT_DEVICE_LABEL).trim() || DEFAULT_DEVICE_LABEL,
         includeJournalNotes: Boolean(includeJournalNotes),
         autoCompact: Boolean(autoCompact),
         overwriteLowerInBatch: Boolean(overwriteLowerInBatch),
-        viewMode: bookViewMode === 'list' ? 'list' : 'shelf'
+        viewMode: bookViewMode === 'list' ? 'list' : 'shelf',
+        bookSort: VALID_SORTS.includes(bookSort) ? bookSort : 'smart',
+        ...(storygraphProfileUrl ? { profileUrl: storygraphProfileUrl } : {}),
+        ...(Object.keys(cleanedGoals).length > 0 ? { yearlyGoals: cleanedGoals } : {}),
+        ...(Object.keys(cleanedSgGoals).length > 0 ? { storygraphGoals: cleanedSgGoals } : {})
       };
       try {
         await saveMapData();
       } catch (_) {}
+    }
+
+    function applyParsedReadingGoals(parsedGoals) {
+      if (!parsedGoals || !parsedGoals.hasGoals || !/^\d{4}$/.test(String(parsedGoals.year || ''))) {
+        return '';
+      }
+      const yr = String(parsedGoals.year);
+      storygraphGoals[yr] = Object.assign({}, parsedGoals.goals, {
+        syncedAt: new Date().toISOString()
+      });
+      return yr;
     }
 
     function schedulePrefsSave() {
@@ -316,6 +440,16 @@
         return Boolean(await showWebConfirm(message));
       }
       return window.confirm(message);
+    }
+
+    async function promptAction(message, defaultVal) {
+      if (typeof globalThis.__SG_PROMPT === 'function') {
+        return globalThis.__SG_PROMPT(message, defaultVal);
+      }
+      if (typeof window !== 'undefined' && typeof window.prompt === 'function') {
+        return window.prompt(message, defaultVal);
+      }
+      return null;
     }
 
     function setBanner(text, kind) {
@@ -440,7 +574,7 @@
       return 'Syncing';
     }
 
-    function setSyncProgress(percent, text, state, opLabel) {
+    function setSyncProgress(percent, text, state, opLabel, extra) {
       stopSyncAutoHide();
       const box = $('#sg-sync-progress');
       const fill = $('#sg-sync-fill');
@@ -485,6 +619,15 @@
             ? 'Cancelling…'
             : String(opLabel || inferSyncOpLabel(text, isDone, isErr, isCancelled));
       }
+      const rateRow = $('#sg-sync-rate-row');
+      const rateLink = $('#sg-sync-rate-link');
+      const rateBookId = extra && extra.rateBookId ? String(extra.rateBookId) : '';
+      if (rateRow && rateRow.classList) {
+        rateRow.classList.toggle('show', Boolean(isDone && rateBookId));
+      }
+      if (rateLink && typeof rateLink.setAttribute === 'function') {
+        rateLink.setAttribute('href', rateBookId ? `${BASE_URL}/books/${enc(rateBookId)}` : '#');
+      }
       if (syncProgState.finished) stopSyncCreep();
       else scheduleSyncCreep();
     }
@@ -505,6 +648,106 @@
           box.setAttribute('aria-hidden', 'true');
         }
       }
+      const rateRow = $('#sg-sync-rate-row');
+      if (rateRow && rateRow.classList) rateRow.classList.remove('show');
+    }
+
+    function updateSettingsDot() {
+      const dot = $('#sg-settings-dot');
+      if (!dot || !dot.classList) return;
+      const isErr =
+        sessionErrorState ||
+        outboxBytes >= OUTBOX_WARN_BYTES ||
+        mapBytes >= PLUGIN_FILE_LIMIT_BYTES ||
+        historyBytes >= PLUGIN_FILE_LIMIT_BYTES;
+      const isWarn =
+        !isErr &&
+        (!cookieMap._storygraph_session ||
+          mapBytes >= PLUGIN_FILE_WARN_BYTES ||
+          historyBytes >= PLUGIN_FILE_WARN_BYTES);
+      dot.classList.toggle('sg-dot-show', isErr || isWarn);
+      dot.classList.toggle('sg-dot-err', isErr);
+      dot.classList.toggle('sg-dot-warn', isWarn);
+    }
+
+    function syncSettingsModalDom() {
+      const modal = $('#sg-settings-modal');
+      if (modal && modal.classList) {
+        modal.classList.toggle('show', settingsModalOpen);
+        if (typeof modal.setAttribute === 'function') {
+          modal.setAttribute('aria-hidden', settingsModalOpen ? 'false' : 'true');
+        }
+      }
+      const btn = $('#sg-settings-btn');
+      if (btn && typeof btn.setAttribute === 'function') {
+        btn.setAttribute('aria-expanded', settingsModalOpen ? 'true' : 'false');
+      }
+      const tabsEl = $('#sg-settings-tabs');
+      if (tabsEl) {
+        for (const tBtn of tabsEl.querySelectorAll('button')) {
+          const tab = tBtn.getAttribute('data-settings-tab');
+          if (!tab) continue;
+          const active = tab === activeSettingsTab;
+          if (tBtn.classList) tBtn.classList.toggle('sg-modal-tab-active', active);
+          if (typeof tBtn.setAttribute === 'function') {
+            tBtn.setAttribute('aria-selected', active ? 'true' : 'false');
+          }
+        }
+      }
+      const panes = {
+        account: $('#sg-account-details'),
+        tools: $('#sg-tools-details'),
+        sd: $('#sg-sd-details')
+      };
+      for (const [key, pane] of Object.entries(panes)) {
+        if (!pane) continue;
+        const active = key === activeSettingsTab;
+        if (pane.classList) pane.classList.toggle('sg-pane-active', active);
+        pane.open = settingsModalOpen && active;
+      }
+    }
+
+    function openSettingsModal(tab, opts = {}) {
+      let nextTab = SETTINGS_TABS.includes(tab) ? tab : '';
+      if (!nextTab) {
+        nextTab = !cookieMap._storygraph_session || sessionErrorState ? 'account' : lastSettingsTab;
+      }
+      activeSettingsTab = nextTab;
+      lastSettingsTab = nextTab;
+      settingsModalOpen = true;
+      syncSettingsModalDom();
+      if (nextTab === 'sd' && !sdBrowserLoaded && !sdBrowserLoading) {
+        loadSdFolder(sdBrowserPath);
+      }
+      if (nextTab === 'stats') {
+        const archYears = getArchivedYearsList();
+        const curYr = String(new Date().getFullYear());
+        const yrToLoad =
+          statsSelectedYear === 'all'
+            ? archYears
+            : archYears.includes(statsSelectedYear)
+              ? [statsSelectedYear]
+              : [];
+        if (yrToLoad.length > 0 && yrToLoad.some((y) => y !== curYr && !loadedHistoryArchives[y])) {
+          ensureHistoryArchivesLoaded(yrToLoad).then(() => {
+            renderReadingStats(cachedBookRows || (cachedBookRows = buildBookRows()));
+          });
+        }
+        renderReadingStats(cachedBookRows || (cachedBookRows = buildBookRows()));
+      }
+      if (opts && opts.focusCookie) {
+        const inp = $('#sg-cookie-input');
+        if (inp && typeof inp.focus === 'function') inp.focus();
+      }
+    }
+
+    function closeSettingsModal(opts = {}) {
+      settingsModalOpen = false;
+      syncSettingsModalDom();
+      if (opts && opts.restoreFocus) {
+        const btn = $('#sg-settings-btn');
+        if (btn && typeof btn.focus === 'function') btn.focus();
+      }
     }
 
     function setBusy(isBusy) {
@@ -512,7 +755,7 @@
       const wrap = $('.sg-wrap');
       if (wrap) wrap.classList.toggle('sg-busy', isBusy);
       for (const btn of container.querySelectorAll('button')) {
-        if (btn.id === 'sg-sync-cancel') continue;
+        if (btn.id === 'sg-sync-cancel' || btn.id === 'sg-settings-close') continue;
         if (isBusy) {
           if (!btn.disabled) {
             btn.dataset.sgWasEnabled = '1';
@@ -554,24 +797,168 @@
     }
 
     const sleepMs = (ms) => new Promise((r) => setTimeout(r, ms));
+    const getLocalRetryDelayMs = () => {
+      const d = Array.isArray(globalThis.__SG_FETCH_RETRY_DELAYS_MS)
+        ? Number(globalThis.__SG_FETCH_RETRY_DELAYS_MS[0])
+        : 150;
+      return Math.max(0, Math.min(150, Number.isFinite(d) ? d : 150));
+    };
+
+    function enqueueSdWrite(fn) {
+      const next = sdWriteChain.then(fn, fn);
+      sdWriteChain = next.catch(() => {});
+      return next;
+    }
 
     async function readPluginText(filename) {
-      const res = await fetch(api.pluginFile(filename), { cache: 'no-store' });
-      if (res.status === 404) return null;
-      if (!res.ok) throw new Error(`Read ${filename} failed: HTTP ${res.status}`);
-      return res.text();
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          const res = await fetch(api.pluginFile(filename), { cache: 'no-store' });
+          if (res.status === 404) return null;
+          if (!res.ok) {
+            const err = new Error(`Read ${filename} failed: HTTP ${res.status}`);
+            err.status = res.status;
+            throw err;
+          }
+          return await res.text();
+        } catch (err) {
+          if (attempt === 0 && (isTransientFetchError(err, null) || (err && err.status === 503))) {
+            const wait = getLocalRetryDelayMs();
+            if (wait > 0) await sleepMs(wait);
+            continue;
+          }
+          throw err;
+        }
+      }
+      return null;
     }
 
     async function writePluginText(filename, text) {
-      return api.writeFile(pluginPath(PLUGIN_DIR, filename), utf8ToBase64(text));
+      const content = String(text == null ? '' : text);
+      const bytes = new TextEncoder().encode(content).length;
+      if (bytes > PLUGIN_FILE_LIMIT_BYTES) {
+        throw new Error(
+          `Cannot write ${filename}: ${formatByteSize(bytes)} exceeds device 256 KB (${PLUGIN_FILE_LIMIT_BYTES} B) limit.`
+        );
+      }
+      return enqueueSdWrite(async () => {
+        const destPath = pluginPath(PLUGIN_DIR, filename);
+        const b64 = utf8ToBase64(content);
+        for (let attempt = 0; attempt < 2; attempt++) {
+          try {
+            const res = await api.writeFile(destPath, b64);
+            if (res && res.ok === false) {
+              throw new Error(res.error || `Write ${filename} failed on device`);
+            }
+            if (filename === MAP_FILE) mapBytes = bytes;
+            else if (filename === HISTORY_FILE) historyBytes = bytes;
+            return res;
+          } catch (err) {
+            if (attempt === 0 && isTransientFetchError(err, null)) {
+              const wait = getLocalRetryDelayMs();
+              if (wait > 0) await sleepMs(wait);
+              continue;
+            }
+            throw err;
+          }
+        }
+      });
+    }
+
+    function getArchivedYearsList() {
+      const list = mapData && Array.isArray(mapData.historyArchives) ? mapData.historyArchives : [];
+      return Array.from(new Set(list.filter((y) => /^\d{4}$/.test(String(y || ''))).map(String))).sort(
+        (a, b) => Number(b) - Number(a)
+      );
+    }
+
+    async function ensureHistoryArchivesLoaded(years) {
+      const targetYears = Array.isArray(years) ? years : [];
+      let loadedAny = false;
+      for (const yr of targetYears) {
+        const y = String(yr || '');
+        const fname = historyArchiveFilename(y);
+        if (!fname || Object.prototype.hasOwnProperty.call(loadedHistoryArchives, y)) continue;
+        try {
+          const text = await readPluginText(fname);
+          if (text && text.trim()) {
+            const parsed = JSON.parse(text);
+            if (parsed && typeof parsed === 'object' && parsed.books && typeof parsed.books === 'object') {
+              loadedHistoryArchives[y] = cloneHistoryData(parsed);
+              loadedAny = true;
+            }
+          } else {
+            loadedHistoryArchives[y] = { version: 2, books: {} };
+          }
+        } catch (_) {}
+      }
+      return loadedAny;
+    }
+
+    function getCombinedHistoryForTarget(targetYear) {
+      const archYears = getArchivedYearsList();
+      if (archYears.length === 0) return historyData;
+      const toMerge = [];
+      for (const yr of archYears) {
+        if ((targetYear === 'all' || targetYear === yr) && loadedHistoryArchives[yr]) {
+          toMerge.push(loadedHistoryArchives[yr]);
+        }
+      }
+      return toMerge.length > 0 ? mergeArchivedHistoryData(historyData, toMerge) : historyData;
+    }
+
+    async function archiveOldHistoryYears(opts = {}) {
+      if (archivingInProgress) return { archivedCount: 0, archivedYears: [] };
+      const curYr = String(new Date().getFullYear());
+      const plan = planYearlyHistoryArchive(historyData, curYr);
+      if (plan.archivedCount === 0 || plan.archivedYears.length === 0) {
+        if (!opts.silent) {
+          setBanner(`No synced reading sessions older than ${curYr} to archive.`, 'muted');
+        }
+        return { archivedCount: 0, archivedYears: [] };
+      }
+      archivingInProgress = true;
+      try {
+        await ensureHistoryArchivesLoaded(plan.archivedYears);
+        for (const yr of plan.archivedYears) {
+          const fname = historyArchiveFilename(yr);
+          if (!fname) continue;
+          const existing = loadedHistoryArchives[yr] || { version: 2, books: {} };
+          const merged = mergeArchivedHistoryData(existing, [plan.archivesByYear[yr]]);
+          await writePluginText(fname, serializePluginJson(merged));
+          loadedHistoryArchives[yr] = merged;
+        }
+        const unionYears = Array.from(new Set([...getArchivedYearsList(), ...plan.archivedYears])).sort(
+          (a, b) => Number(b) - Number(a)
+        );
+        historyData = plan.trimmedHistory;
+        mapData.historyArchives = unionYears;
+        await writePluginText(HISTORY_FILE, serializePluginJson(historyData));
+        await saveMapData();
+        return { archivedCount: plan.archivedCount, archivedYears: plan.archivedYears };
+      } finally {
+        archivingInProgress = false;
+      }
     }
 
     async function saveMapData() {
-      await writePluginText(MAP_FILE, JSON.stringify(mapData, null, 2));
+      cachedBookRows = null;
+      await writePluginText(MAP_FILE, serializePluginJson(mapData));
     }
 
     async function saveHistoryData() {
-      await writePluginText(HISTORY_FILE, JSON.stringify(historyData, null, 2));
+      cachedBookRows = null;
+      await writePluginText(HISTORY_FILE, serializePluginJson(historyData));
+      const curYr = String(new Date().getFullYear());
+      if (
+        !archivingInProgress &&
+        historyBytes >= HISTORY_ARCHIVE_THRESHOLD_BYTES &&
+        countArchivableSessions(historyData, curYr) > 0
+      ) {
+        try {
+          await archiveOldHistoryYears({ silent: true });
+        } catch (_) {}
+      }
     }
 
     async function fetchStoryGraphHtml(url) {
@@ -1402,59 +1789,83 @@
 
     async function loadLocalState() {
       await flushPendingPrefsSave();
-      const [eventsText, mapText, backfillText, historyText] = await Promise.all([
-        readPluginText(EVENTS_FILE),
-        readPluginText(MAP_FILE),
-        readPluginText(BACKFILL_FILE),
-        readPluginText(HISTORY_FILE)
-      ]);
+      cachedBookRows = null;
+      localLoadWarnings = [];
+      const eventsText = await readPluginText(EVENTS_FILE);
+      const mapText = await readPluginText(MAP_FILE);
+      const backfillText = await readPluginText(BACKFILL_FILE);
+      const historyText = await readPluginText(HISTORY_FILE);
 
       outboxRaw = eventsText || '';
       outboxBytes = new TextEncoder().encode(outboxRaw).length;
+      mapBytes = mapText ? new TextEncoder().encode(mapText).length : 0;
+      historyBytes = historyText ? new TextEncoder().encode(historyText).length : 0;
       outboxBooks = reduceEventsJsonl(outboxRaw);
+      backfillCache = null;
 
-      if (backfillText) {
-        try {
-          const parsedBackfill = JSON.parse(backfillText);
-          if (parsedBackfill && typeof parsedBackfill === 'object') {
-            outboxBooks = mergeBackfillIntoEvents(outboxBooks, parsedBackfill);
-          }
-        } catch (_) {}
-      }
-
-      if (mapText) {
+      let mapCorrupt = false;
+      if (mapText && mapText.trim()) {
         try {
           const parsed = JSON.parse(mapText);
           if (parsed && typeof parsed === 'object' && parsed.books && typeof parsed.books === 'object') {
             mapData = parsed;
+          } else {
+            mapCorrupt = true;
+            localLoadWarnings.push('storygraph-map.json has an unexpected structure — restore a backup in Settings → Tools.');
           }
-        } catch (_) {}
+        } catch (_) {
+          mapCorrupt = true;
+          localLoadWarnings.push('storygraph-map.json could not be parsed — restore a backup in Settings → Tools.');
+        }
       }
 
       if (mapData.prefs && typeof mapData.prefs === 'object') {
         applyPrefsFromMap();
       } else if (
-        deviceLabel !== DEFAULT_DEVICE_LABEL ||
-        !includeJournalNotes ||
-        !autoCompact ||
-        overwriteLowerInBatch
+        !mapCorrupt &&
+        (deviceLabel !== DEFAULT_DEVICE_LABEL ||
+          !includeJournalNotes ||
+          !autoCompact ||
+          overwriteLowerInBatch ||
+          Boolean(storygraphProfileUrl) ||
+          Object.keys(yearlyGoals || {}).length > 0 ||
+          Object.keys(storygraphGoals || {}).length > 0)
       ) {
         await persistPrefsToSd();
       }
 
-      if (historyText) {
+      let historySavedOk = true;
+      if (historyText && historyText.trim()) {
         try {
           const parsedHist = JSON.parse(historyText);
           if (parsedHist && typeof parsedHist === 'object' && parsedHist.books && typeof parsedHist.books === 'object') {
             historyData = cloneHistoryData(parsedHist);
+          } else {
+            historySavedOk = false;
+            localLoadWarnings.push('reading-history.json has an unexpected structure — auto-drain paused to protect data.');
           }
-        } catch (_) {}
+        } catch (_) {
+          historySavedOk = false;
+          localLoadWarnings.push('reading-history.json could not be parsed — auto-drain paused to protect data.');
+        }
       }
       const histMerge = mergeEventsIntoHistory(historyData, outboxRaw);
       if (histMerge.changed) {
         historyData = histMerge.history;
         try {
           await saveHistoryData();
+        } catch (_) {
+          historySavedOk = false;
+        }
+      }
+
+      if (backfillText) {
+        try {
+          const parsedBackfill = JSON.parse(backfillText);
+          if (parsedBackfill && typeof parsedBackfill === 'object') {
+            backfillCache = parsedBackfill;
+            outboxBooks = mergeBackfillIntoEvents(outboxBooks, parsedBackfill, historyData);
+          }
         } catch (_) {}
       }
 
@@ -1512,6 +1923,13 @@
       if (histMigratedAny) {
         try {
           await saveHistoryData();
+        } catch (_) {
+          historySavedOk = false;
+        }
+      }
+      if (autoCompact && historySavedOk && outboxBytes > 1) {
+        try {
+          await drainOutboxIfSafe();
         } catch (_) {}
       }
     }
@@ -1519,12 +1937,15 @@
     function buildBookRows() {
       const rows = [];
       const seenKeys = new Set();
+      const seenNormFiles = new Set();
 
       for (const book of outboxBooks.values()) {
         const match = findMappingForBook(mapData, book);
         const mapping = match ? match.entry : null;
         if (!mapping && isBookIgnored(mapData, book)) continue;
         seenKeys.add(book.sdPath);
+        if (book.normFilename) seenNormFiles.add(book.normFilename);
+        const customPgs = !mapping && mapData.customPages ? Number(mapData.customPages[book.sdPath]) || 0 : 0;
         rows.push({
           key: book.sdPath,
           sdPath: book.sdPath,
@@ -1539,6 +1960,7 @@
           startDate: book.startDate || '',
           lastDate: book.lastDate || '',
           documentHash: book.documentHash || mapping?.documentHash || '',
+          pageCount: resolveBookPageCount({ mapping }) || customPgs,
           fromBackfillOnly: book.lastEvent === 'backfill',
           mapping
         });
@@ -1546,10 +1968,13 @@
 
       for (const [key, mapping] of Object.entries(mapData.books || {})) {
         if (!mapping || seenKeys.has(key) || seenKeys.has(mapping.sdPath)) continue;
-        const meta = extractFilenameMeta(mapping.sdPath || key);
+        const mPath = mapping.sdPath || key;
+        const meta = extractFilenameMeta(mPath);
+        seenKeys.add(mPath);
+        if (meta.normFilename) seenNormFiles.add(meta.normFilename);
         rows.push({
-          key: mapping.sdPath || key,
-          sdPath: mapping.sdPath || key,
+          key: mPath,
+          sdPath: mPath,
           title: mapping.title || meta.title,
           author: mapping.author || meta.author,
           devicePercent: null,
@@ -1561,13 +1986,49 @@
           startDate: '',
           lastDate: '',
           documentHash: mapping.documentHash || '',
+          pageCount: resolveBookPageCount({ mapping }),
           mapping
+        });
+      }
+
+      for (const [bookPath, rec] of Object.entries((historyData && historyData.books) || {})) {
+        if (!rec || seenKeys.has(bookPath)) continue;
+        const meta = extractFilenameMeta(bookPath);
+        if (meta.normFilename && seenNormFiles.has(meta.normFilename)) continue;
+        const desc = {
+          sdPath: bookPath,
+          normFilename: meta.normFilename,
+          normTitle: meta.normTitle,
+          normAuthor: meta.normAuthor
+        };
+        if (findMappingForBook(mapData, desc) || isBookIgnored(mapData, desc)) continue;
+        if (getBookHistorySessions(historyData, { sdPath: bookPath }).length === 0) continue;
+        seenKeys.add(bookPath);
+        if (meta.normFilename) seenNormFiles.add(meta.normFilename);
+        const customPgs = mapData.customPages ? Number(mapData.customPages[bookPath]) || 0 : 0;
+        rows.push({
+          key: bookPath,
+          sdPath: bookPath,
+          title: meta.title,
+          author: meta.author,
+          devicePercent: null,
+          rawPercent: null,
+          durationSeconds: 0,
+          pagesTurned: 0,
+          sessions: 0,
+          lastReadTs: null,
+          startDate: '',
+          lastDate: '',
+          documentHash: '',
+          pageCount: customPgs,
+          mapping: null
         });
       }
 
       for (const book of stagedBooks.values()) {
         if (!book || seenKeys.has(book.sdPath)) continue;
         seenKeys.add(book.sdPath);
+        const customPgs = mapData.customPages ? Number(mapData.customPages[book.sdPath]) || 0 : 0;
         rows.push({
           key: book.sdPath,
           sdPath: book.sdPath,
@@ -1582,6 +2043,7 @@
           startDate: '',
           lastDate: '',
           documentHash: '',
+          pageCount: customPgs,
           mapping: null,
           staged: true
         });
@@ -1610,6 +2072,22 @@
           const histDur = histDays.reduce((sum, d) => sum + (d.durationSeconds || 0), 0);
           if (histDur > (row.durationSeconds || 0)) {
             row.durationSeconds = histDur;
+          }
+          const activeSess = histSessions.filter((s) => s && s.syncStatus !== 'skipped');
+          let maxSessTs = 0;
+          let activeSessCount = 0;
+          for (const s of activeSess) {
+            const rawTs = s.sortTs ?? s.endTime ?? s.startTime;
+            const tsVal = rawTs !== null && rawTs !== undefined && rawTs !== '' && Number.isFinite(Number(rawTs)) ? Number(rawTs) : 0;
+            if (tsVal > maxSessTs) maxSessTs = tsVal;
+            if (s.recordType === 'reading_session') activeSessCount++;
+            else if (s.recordType === 'legacy_daily_summary') activeSessCount += Math.max(1, Number(s.legacySessionCount) || 1);
+          }
+          if (maxSessTs > (row.lastReadTs || 0)) {
+            row.lastReadTs = maxSessTs;
+          }
+          if (activeSessCount > (row.sessions || 0)) {
+            row.sessions = activeSessCount;
           }
           const firstSessionStart =
             histSessions.length > 0 ? histSessions[0].startDate || histSessions[0].date : '';
@@ -1678,8 +2156,7 @@
       sessionVerified = false;
       sessionErrorState = true;
       updateCookieBadge();
-      const acc = $('#sg-account-details');
-      if (acc) acc.open = true;
+      openSettingsModal('account');
     }
 
     function updateCookieBadge() {
@@ -1729,6 +2206,7 @@
         meter.textContent = `Headers: ${kb} / 4.0 KB${note}`;
         meter.className = bytes > 3900 ? 'sg-err' : bytes > 3200 ? 'sg-warn' : 'sg-muted';
       }
+      updateSettingsDot();
     }
 
     async function verifySession() {
@@ -1744,6 +2222,21 @@
           sessionVerified = true;
           sessionErrorState = false;
           currentReads = parsed.currentReads || [];
+          homepageToReadUrl = parsed.toReadUrl || '';
+          const prevProfileUrl = storygraphProfileUrl;
+          if (parsed.profileUrl) storygraphProfileUrl = parsed.profileUrl;
+          let goalsUpdated = storygraphProfileUrl !== prevProfileUrl;
+          let syncedGoalYr = applyParsedReadingGoals(parsed.readingGoals);
+          if (!syncedGoalYr && storygraphProfileUrl) {
+            try {
+              const profileHtml = await fetchStoryGraphHtml(storygraphProfileUrl);
+              syncedGoalYr = applyParsedReadingGoals(parseStoryGraphReadingGoals(profileHtml));
+            } catch (_) {}
+          }
+          if (syncedGoalYr) {
+            goalsUpdated = true;
+            if (!statsSelectedYear || statsSelectedYear === syncedGoalYr) statsSelectedYear = syncedGoalYr;
+          }
           let coverSaved = false;
           for (const cr of currentReads) {
             if (!cr || !cr.bookId || !cr.coverUrl) continue;
@@ -1754,23 +2247,28 @@
               }
             }
           }
-          if (coverSaved) {
+          if (goalsUpdated) {
+            await persistPrefsToSd();
+          } else if (coverSaved) {
             try {
               await saveMapData();
             } catch (_) {}
           }
-          const accDet = $('#sg-account-details');
-          if (accDet) accDet.open = false;
+          closeSettingsModal();
           updateCookieBadge();
           renderBooks();
+          const goalNote =
+            syncedGoalYr && storygraphGoals[syncedGoalYr]
+              ? ` · ${syncedGoalYr} goals synced`
+              : '';
           setSyncProgress(
             100,
-            `100% — Connected (${currentReads.length} Current Read(s))`,
+            `100% — Connected (${currentReads.length} Current Read(s)${goalNote})`,
             'done',
             'Connected'
           );
           setBanner(
-            `Session verified. Found ${currentReads.length} Current Read(s) for quick linking.`,
+            `Session verified. Found ${currentReads.length} Current Read(s) for quick linking${goalNote}.`,
             'ok'
           );
         } catch (err) {
@@ -1801,6 +2299,8 @@
       if (existingMatch && existingMatch.key && existingMatch.key !== row.sdPath) {
         delete mapData.books[existingMatch.key];
       }
+      const customPgs = mapData.customPages ? Number(mapData.customPages[row.sdPath]) || 0 : 0;
+      const useCustomPgs = !selection.pages && customPgs > 0;
       mapData.books[row.sdPath] = {
         bookId: selection.bookId,
         title: selection.title || (prev && prev.title) || row.title,
@@ -1809,12 +2309,16 @@
         normFilename: extractFilenameMeta(row.sdPath).normFilename,
         documentHash: row.documentHash || (prev && prev.documentHash) || '',
         trackingMode: selection.trackingMode || (prev && prev.trackingMode) || 'percentage',
-        pageCount: selection.pages || 0,
+        pageCount: selection.pages || (useCustomPgs ? customPgs : 0),
+        ...(useCustomPgs ? { manualPageCount: true } : {}),
         status: selection.status || (prev && prev.status) || 'currently-reading',
         coverUrl: isChanging ? (selection.coverUrl || '') : (selection.coverUrl || (prev && prev.coverUrl) || ''),
         lastSyncedPercent: selection.percent ?? null,
         lastSyncedAt: null
       };
+      if (mapData.customPages && mapData.customPages[row.sdPath]) {
+        delete mapData.customPages[row.sdPath];
+      }
       unignoreBookInMap(mapData, row);
       try {
         await saveMapData();
@@ -2166,7 +2670,9 @@
       }
 
       mapping.trackingMode = usePages ? 'pages' : 'percentage';
-      mapping.pageCount = pageInfo.bookNumOfPages || mapping.pageCount || 0;
+      if (!mapping.manualPageCount) {
+        mapping.pageCount = pageInfo.bookNumOfPages || mapping.pageCount || 0;
+      }
       mapping.status = currentStatus;
       if (pageInfo.coverUrl) mapping.coverUrl = pageInfo.coverUrl;
       mapping.lastSyncedPercent = row.devicePercent;
@@ -2221,7 +2727,19 @@
             }
           });
           if (res.outcome === 'synced') {
-            setSyncProgress(100, res.summary);
+            if (autoCompact && outboxBytes > 1) {
+              try {
+                const dr = await drainOutboxIfSafe();
+                if (dr.drained) renderHeaderStats(cachedBookRows || buildBookRows());
+              } catch (_) {}
+            }
+            setSyncProgress(
+              100,
+              res.summary,
+              'done',
+              undefined,
+              row.mapping.status === 'read' ? { rateBookId: row.mapping.bookId } : null
+            );
             setBanner(res.summary, 'ok');
           } else {
             hideSyncProgress();
@@ -2323,7 +2841,10 @@
               historyData = preHist.history;
               await saveHistoryData();
             }
-            await writePluginText(EVENTS_FILE, compactEventsJsonl(outboxRaw, historyData));
+            await writePluginText(
+              EVENTS_FILE,
+              compactEventsJsonl(outboxRaw, historyData, { mapData, drainArchived: true })
+            );
             await loadLocalState();
             renderAll();
             compactedNote = `, compacted outbox (${outboxBytes}/${OUTBOX_LIMIT_BYTES} B)`;
@@ -2694,11 +3215,22 @@
             await writePluginText(EVENTS_FILE, removeBookFromEventsJsonl(outboxRaw, row.sdPath));
             await loadLocalState();
             renderAll();
+          } else if (autoCompact && outboxBytes > 1) {
+            try {
+              await drainOutboxIfSafe();
+            } catch (_) {}
+            renderBooks();
           } else {
             renderBooks();
           }
           const dateNote = dateRes.updated ? ' (dates synced)' : '';
-          setSyncProgress(100, `Marked "${row.title}" as Read on StoryGraph${dateNote}.`);
+          setSyncProgress(
+            100,
+            `Marked "${row.title}" as Read on StoryGraph${dateNote}.`,
+            'done',
+            undefined,
+            { rateBookId: mapping.bookId }
+          );
           setBanner(`Marked "${row.title}" as Read on StoryGraph${dateNote}.`, 'ok');
       } catch (err) {
           failSyncProgress(err);
@@ -2717,6 +3249,7 @@
       const confirmMessages = {
         paused: `Mark "${row.title}" as Paused on StoryGraph?`,
         'did-not-finish': `Mark "${row.title}" as Did Not Finish (DNF) on StoryGraph?`,
+        'to-read': `Move "${row.title}" to To Be Read on StoryGraph?`,
         rereading: `Start a reread of "${row.title}" on StoryGraph?`
       };
       if (!skipConfirm && confirmMessages[targetStatus]) {
@@ -2729,9 +3262,11 @@
           ? `Pausing "${row.title}"...`
           : targetStatus === 'did-not-finish'
             ? `Marking DNF for "${row.title}"...`
-            : targetStatus === 'rereading'
-              ? `Starting reread for "${row.title}"...`
-              : `Resuming "${row.title}"...`;
+            : targetStatus === 'to-read'
+              ? `Moving "${row.title}" to To Be Read...`
+              : targetStatus === 'rereading'
+                ? `Starting reread for "${row.title}"...`
+                : `Resuming "${row.title}"...`;
 
       await runExclusive(startLabel, async () => {
         try {
@@ -2799,6 +3334,7 @@
           } else {
             await saveMapData();
             if (targetStatus === 'did-not-finish') sectionOpenState.dnf = true;
+            else if (targetStatus === 'to-read') sectionOpenState['to-read'] = true;
             else if (targetStatus === 'currently-reading') sectionOpenState.reading = true;
           }
 
@@ -2810,9 +3346,11 @@
               ? `Marked "${row.title}" as Paused on StoryGraph.`
               : targetStatus === 'did-not-finish'
                 ? `Marked "${row.title}" as Did Not Finish on StoryGraph.`
-                : targetStatus === 'rereading'
-                  ? `Started rereading "${row.title}" on StoryGraph.`
-                  : `Resumed "${row.title}" on StoryGraph.`;
+                : targetStatus === 'to-read'
+                  ? `Moved "${row.title}" to To Be Read on StoryGraph.`
+                  : targetStatus === 'rereading'
+                    ? `Started rereading "${row.title}" on StoryGraph.`
+                    : `Resumed "${row.title}" on StoryGraph.`;
           setSyncProgress(100, doneMsg, 'done');
           setBanner(doneMsg, 'ok');
         } catch (err) {
@@ -2983,6 +3521,7 @@
             await saveMapData();
             if (res.status === 'read') sectionOpenState.read = true;
             else if (res.status === 'did-not-finish') sectionOpenState.dnf = true;
+            else if (res.status === 'to-read') sectionOpenState['to-read'] = true;
           }
           flashKey = row.key;
           renderBooks({ anchorKey: row.key });
@@ -2999,10 +3538,10 @@
       });
     }
 
-    async function pullAllStatuses() {
-      const linkedRows = buildBookRows().filter((r) => r && r.mapping && r.mapping.bookId);
-      if (linkedRows.length === 0) {
-        setBanner('Link at least one book to StoryGraph first.', 'muted');
+    async function pullStatusesBatch(targetRows, opts = {}) {
+      const list = Array.isArray(targetRows) ? targetRows : [];
+      if (list.length === 0) {
+        setBanner(opts.emptyMsg || 'Link at least one book to StoryGraph first.', 'muted');
         return;
       }
 
@@ -3010,24 +3549,26 @@
         typeof globalThis.__SG_CLEAN_PACING_MS === 'number'
           ? globalThis.__SG_CLEAN_PACING_MS
           : CLEAN_JOURNALS_PACING_MS;
-      const total = linkedRows.length;
-      await runExclusive(`Pulling status from StoryGraph (${total} book(s))...`, async () => {
+      const total = list.length;
+      const titleLabel = opts.titleLabel || 'Pulling Status';
+      const batchVerb = opts.batchVerb || 'Pulling';
+      await runExclusive(`${titleLabel} (${total} book(s))...`, async () => {
         beginBatchCancelScope();
+        let dirtySinceSave = 0;
+        let updated = 0;
+        let unchanged = 0;
+        let failed = 0;
+        let cancelled = false;
+        let lastError = '';
         try {
-          let updated = 0;
-          let unchanged = 0;
-          let failed = 0;
-          let cancelled = false;
-          let lastError = '';
-
-          setSyncProgress(0, `Pulling Status (0/${total})...`, 'active', 'Pulling');
+          setSyncProgress(0, `${titleLabel} (0/${total})...`, 'active', batchVerb);
 
           for (let i = 0; i < total; i++) {
             if (syncProgState.cancelRequested) {
               cancelled = true;
               break;
             }
-            const row = linkedRows[i];
+            const row = list[i];
             if (i > 0 && pacingMs > 0) {
               await sleepMs(pacingMs);
               if (syncProgState.cancelRequested) {
@@ -3036,13 +3577,17 @@
               }
             }
             const pct = Math.round(((i + 0.3) / total) * 100);
-            setSyncProgress(pct, `Pulling ${i + 1} of ${total} (${pct}%) — "${row.title}"...`, 'active', 'Pulling');
-            setBanner(`Pulling status ${i + 1}/${total}: "${row.title}"...`, 'muted');
+            setSyncProgress(pct, `${batchVerb} ${i + 1} of ${total} (${pct}%) — "${row.title}"...`, 'active', batchVerb);
+            setBanner(`${titleLabel} ${i + 1}/${total}: "${row.title}"...`, 'muted');
             try {
               const res = await pullBookStatusCore(row);
               if (res.changed) {
                 updated++;
-                await saveMapData();
+                dirtySinceSave++;
+                if (dirtySinceSave >= 5) {
+                  await saveMapData();
+                  dirtySinceSave = 0;
+                }
               } else {
                 unchanged++;
               }
@@ -3051,7 +3596,7 @@
                 donePct,
                 `${res.changed ? 'Updated' : 'Matched'} ${i + 1} of ${total} (${donePct}%) — "${row.title}"`,
                 'active',
-                'Pulling'
+                batchVerb
               );
             } catch (err) {
               failed++;
@@ -3068,44 +3613,81 @@
               }
             }
           }
-
-          renderBooks();
-          renderSdBrowser();
-
-          if (cancelled) {
-            const donePct = Math.round(((updated + unchanged) / total) * 100);
-            const failPart = failed ? `, ${failed} failed` : '';
-            setSyncProgress(
-              donePct,
-              `Cancelled after ${updated + unchanged}/${total}: ${updated} updated, ${unchanged} unchanged${failPart}`,
-              'cancelled',
-              'Cancelled'
-            );
-            setBanner(
-              `Pull status cancelled (${updated} updated, ${unchanged} unchanged${failPart}).`,
-              failed > 0 ? 'err' : 'muted'
-            );
-          } else if (failed > 0) {
-            const failPct = Math.min(99, Math.round(((updated + unchanged) / total) * 100));
-            setSyncProgress(
-              failPct,
-              `Pull status stopped: ${updated} updated, ${unchanged} unchanged, ${failed} failed`,
-              'err',
-              'Pull failed'
-            );
-            setBanner(
-              `Pull status finished: ${updated} updated, ${unchanged} unchanged, ${failed} failed (${lastError}).`,
-              'err'
-            );
-          } else {
-            const msg = `Pulled status for ${total} book(s): ${updated} updated, ${unchanged} unchanged.`;
-            setSyncProgress(100, `100% — ${msg}`, 'done', updated > 0 ? 'Pulled' : 'Up to date');
-            setBanner(msg, updated > 0 ? 'ok' : 'muted');
-          }
         } finally {
+          if (dirtySinceSave > 0) {
+            try {
+              await saveMapData();
+            } catch (_) {}
+          }
           endBatchCancelScope();
         }
+
+        renderBooks();
+        renderSdBrowser();
+
+        if (cancelled) {
+          const donePct = Math.round(((updated + unchanged) / total) * 100);
+          const failPart = failed ? `, ${failed} failed` : '';
+          setSyncProgress(
+            donePct,
+            `Cancelled after ${updated + unchanged}/${total}: ${updated} updated, ${unchanged} unchanged${failPart}`,
+            'cancelled',
+            'Cancelled'
+          );
+          setBanner(
+            `Pull status cancelled (${updated} updated, ${unchanged} unchanged${failPart}).`,
+            failed > 0 ? 'err' : 'muted'
+          );
+        } else if (failed > 0) {
+          const failPct = Math.min(99, Math.round(((updated + unchanged) / total) * 100));
+          setSyncProgress(
+            failPct,
+            `Pull status stopped: ${updated} updated, ${unchanged} unchanged, ${failed} failed`,
+            'err',
+            'Pull failed'
+          );
+          setBanner(
+            `Pull status finished: ${updated} updated, ${unchanged} unchanged, ${failed} failed (${lastError}).`,
+            'err'
+          );
+        } else {
+          const msg = `Pulled status for ${total} book(s): ${updated} updated, ${unchanged} unchanged.`;
+          setSyncProgress(100, `100% — ${msg}`, 'done', updated > 0 ? 'Pulled' : 'Up to date');
+          setBanner(msg, updated > 0 ? 'ok' : 'muted');
+        }
       });
+    }
+
+    async function pullAllStatuses() {
+      const linkedRows = buildBookRows().filter((r) => r && r.mapping && r.mapping.bookId);
+      await pullStatusesBatch(linkedRows, {
+        titleLabel: 'Pulling Status',
+        batchVerb: 'Pulling',
+        emptyMsg: 'Link at least one book to StoryGraph first.'
+      });
+    }
+
+    async function fillMissingMeta() {
+      const missingRows = getMissingMetaRows(buildBookRows());
+      await pullStatusesBatch(missingRows, {
+        titleLabel: 'Filling Missing Covers & Pages',
+        batchVerb: 'Fetching',
+        emptyMsg: 'All linked books already have covers and page counts.'
+      });
+    }
+
+    async function drainOutboxIfSafe() {
+      if (outboxBytes <= 1) return { drained: false, bytes: outboxBytes };
+      const drained = compactEventsJsonl(outboxRaw, historyData, { mapData, drainArchived: true });
+      const drainedBytes = new TextEncoder().encode(drained).length;
+      if (drainedBytes >= outboxBytes) return { drained: false, bytes: outboxBytes };
+      await writePluginText(EVENTS_FILE, drained);
+      outboxRaw = drained;
+      outboxBytes = drainedBytes;
+      const reduced = reduceEventsJsonl(outboxRaw);
+      outboxBooks = backfillCache ? mergeBackfillIntoEvents(reduced, backfillCache, historyData) : reduced;
+      cachedBookRows = null;
+      return { drained: true, bytes: outboxBytes };
     }
 
     async function compactOutbox(opts) {
@@ -3114,7 +3696,7 @@
         let ok = false;
         try {
           ok = await confirmAction(
-            `Compact events.jsonl (${outboxBytes} B) down to the latest snapshot per book?`
+            `Compact events.jsonl (${outboxBytes} B) down to the latest snapshot per active book?`
           );
         } catch (err) {
           setBanner(errMsg(err), 'err');
@@ -3130,7 +3712,7 @@
             historyData = preHist.history;
             await saveHistoryData();
           }
-          const compacted = compactEventsJsonl(outboxRaw, historyData);
+          const compacted = compactEventsJsonl(outboxRaw, historyData, { mapData, drainArchived: true });
           await writePluginText(EVENTS_FILE, compacted);
           await loadLocalState();
           renderAll();
@@ -3142,6 +3724,40 @@
           failSyncProgress(err, 35, 'Compact failed');
           throw err;
         }
+      });
+    }
+
+    function downloadTextFile(filename, text, mime) {
+      globalThis.__SG_LAST_DOWNLOAD = { filename, text, mime };
+      if (
+        typeof Blob !== 'undefined' &&
+        typeof URL !== 'undefined' &&
+        typeof URL.createObjectURL === 'function' &&
+        typeof document !== 'undefined' &&
+        document.body &&
+        typeof document.body.appendChild === 'function'
+      ) {
+        const blob = new Blob([text], { type: mime || 'application/octet-stream' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = filename;
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        URL.revokeObjectURL(url);
+      }
+    }
+
+    async function readFileAsText(file) {
+      if (typeof file.text === 'function') {
+        return await file.text();
+      }
+      return await new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result || ''));
+        reader.onerror = () => reject(reader.error || new Error('Failed to read file'));
+        reader.readAsText(file);
       });
     }
 
@@ -3159,16 +3775,204 @@
         null,
         2
       );
-      const blob = new Blob([payload], { type: 'application/json' });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = 'storygraph-sync-settings.json';
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
-      URL.revokeObjectURL(url);
+      downloadTextFile('storygraph-sync-settings.json', payload, 'application/json');
       setBanner('Exported browser settings JSON.', 'ok');
+    }
+
+    function getQuickLinkCandidates() {
+      const seen = new Set();
+      const out = [];
+      for (const c of [...currentReads, ...toReadBooks]) {
+        if (!c || !c.bookId || seen.has(c.bookId)) continue;
+        seen.add(c.bookId);
+        out.push(c);
+      }
+      return out;
+    }
+
+    async function syncStoryGraphGoals() {
+      await runExclusive('Syncing StoryGraph Reading Goals...', async () => {
+        setSyncProgress(25, 'Fetching StoryGraph Reading Goals...', 'active', 'Syncing Goals');
+        try {
+          let syncedYear = '';
+          if (!storygraphProfileUrl) {
+            const homeHtml = await fetchStoryGraphHtml(BASE_URL + '/');
+            const parsedHome = parseStoryGraphHomepage(homeHtml);
+            if (!parsedHome.csrf) {
+              markSessionExpired();
+              throw new Error('StoryGraph did not recognize your login — copy fresh cookies from your browser and try again.');
+            }
+            sessionVerified = true;
+            sessionErrorState = false;
+            currentReads = parsedHome.currentReads || currentReads;
+            if (parsedHome.toReadUrl) homepageToReadUrl = parsedHome.toReadUrl;
+            if (parsedHome.profileUrl) storygraphProfileUrl = parsedHome.profileUrl;
+            syncedYear = applyParsedReadingGoals(parsedHome.readingGoals);
+          }
+          if (!syncedYear) {
+            const targetUrl = storygraphProfileUrl || BASE_URL + '/';
+            setSyncProgress(60, 'Loading StoryGraph profile goals...', 'active', 'Syncing Goals');
+            const profileHtml = await fetchStoryGraphHtml(targetUrl);
+            const parsedProfile = parseStoryGraphReadingGoals(profileHtml);
+            syncedYear = applyParsedReadingGoals(parsedProfile);
+          }
+          if (!syncedYear) {
+            setSyncProgress(100, 'No active Reading Goals found on your StoryGraph profile.', 'done', 'No Goals Found');
+            setBanner('No active Reading Goals (Books/Pages/Hours) found on your StoryGraph profile.', 'muted');
+            return;
+          }
+          statsSelectedYear = syncedYear;
+          await persistPrefsToSd();
+          updateCookieBadge();
+          renderReadingStats(cachedBookRows || (cachedBookRows = buildBookRows()));
+          const g = storygraphGoals[syncedYear] || {};
+          const labels = [];
+          if (g.books) labels.push('Books');
+          if (g.pages) labels.push('Pages');
+          if (g.hours) labels.push('Hours');
+          const summary = `Synced ${syncedYear} StoryGraph Reading Goals (${labels.join(', ')}).`;
+          setSyncProgress(100, summary, 'done', 'Goals Synced');
+          setBanner(summary, 'ok');
+        } catch (err) {
+          failSyncProgress(err, 25, 'Goals sync failed');
+          throw err;
+        }
+      });
+    }
+
+    async function fetchToReadShelf() {
+      await runExclusive('Fetching StoryGraph To-Read shelf...', async () => {
+        setSyncProgress(25, 'Fetching StoryGraph To-Read shelf...', 'active', 'Fetching');
+        try {
+          const url = homepageToReadUrl || `${BASE_URL}/to-read`;
+          const html = await fetchStoryGraphHtml(url);
+          const parsed = parseStoryGraphShelfPage(html, 'to-read');
+          toReadBooks = parsed.books || [];
+          renderBooks();
+          const msg = `Loaded ${toReadBooks.length} To-Read book(s) for quick linking.`;
+          setSyncProgress(100, msg, 'done', 'Loaded');
+          setBanner(msg, toReadBooks.length > 0 ? 'ok' : 'muted');
+        } catch (err) {
+          failSyncProgress(err, 25, 'Fetch failed');
+          throw err;
+        }
+      });
+    }
+
+    async function quickLinkAllMatched() {
+      const matches = findAllCurrentReadMatches(cachedBookRows || buildBookRows(), getQuickLinkCandidates());
+      if (matches.length === 0) {
+        setBanner('No unlinked books match your loaded StoryGraph shelves.', 'muted');
+        return;
+      }
+      await runExclusive(`Quick-linking ${matches.length} book(s)...`, async () => {
+        setSyncProgress(40, `Quick-linking ${matches.length} book(s)...`, 'active', 'Linking');
+        let linkedCount = 0;
+        for (const { row, match } of matches) {
+          if (!row || !match || !match.bookId) continue;
+          const customPgs = mapData.customPages ? Number(mapData.customPages[row.sdPath]) || 0 : 0;
+          const useCustomPgs = !match.pages && customPgs > 0;
+          mapData.books[row.sdPath] = {
+            bookId: match.bookId,
+            title: match.title || row.title,
+            author: match.author || row.author,
+            sdPath: row.sdPath,
+            normFilename: extractFilenameMeta(row.sdPath).normFilename,
+            documentHash: row.documentHash || '',
+            trackingMode: match.trackingMode || 'percentage',
+            pageCount: match.pages || (useCustomPgs ? customPgs : 0),
+            ...(useCustomPgs ? { manualPageCount: true } : {}),
+            status: match.status || 'currently-reading',
+            coverUrl: match.coverUrl || '',
+            lastSyncedPercent: match.percent ?? null,
+            lastSyncedAt: null
+          };
+          if (mapData.customPages && mapData.customPages[row.sdPath]) {
+            delete mapData.customPages[row.sdPath];
+          }
+          unignoreBookInMap(mapData, row);
+          stagedBooks.delete(row.sdPath);
+          linkedCount++;
+        }
+        await saveMapData();
+        for (const { match } of matches) {
+          if (match && match.status === 'to-read') sectionOpenState['to-read'] = true;
+          else if (match) sectionOpenState.reading = true;
+        }
+        renderBooks();
+        renderSdBrowser();
+        renderIgnoredBooks();
+        const msg = `Quick-linked ${linkedCount} book(s) to StoryGraph.`;
+        setSyncProgress(100, msg, 'done', 'Linked');
+        setBanner(msg, 'ok');
+      });
+    }
+
+    async function exportLibraryBackup() {
+      const archYears = getArchivedYearsList();
+      if (archYears.length > 0) await ensureHistoryArchivesLoaded(archYears);
+      const combinedHist = getCombinedHistoryForTarget('all');
+      const payload = serializePluginJson(buildLibraryBackupPayload(mapData, combinedHist));
+      const stamp = localIsoDateFromTs(Math.floor(Date.now() / 1000)) || 'backup';
+      downloadTextFile(`storygraph-sync-backup-${stamp}.json`, payload, 'application/json');
+      setBanner('Exported cookie-free library & history backup (.json).', 'ok');
+    }
+
+    async function exportReadingLogCsv() {
+      const archYears = getArchivedYearsList();
+      if (archYears.length > 0) await ensureHistoryArchivesLoaded(archYears);
+      const combinedHist = getCombinedHistoryForTarget('all');
+      const rows = cachedBookRows || (cachedBookRows = buildBookRows());
+      const csv = buildReadingLogCsv(rows, combinedHist);
+      const stamp = localIsoDateFromTs(Math.floor(Date.now() / 1000)) || 'log';
+      downloadTextFile(`storygraph-reading-log-${stamp}.csv`, csv, 'text/csv;charset=utf-8');
+      setBanner(`Exported reading log CSV (${rows.length} book(s)).`, 'ok');
+    }
+
+    async function restoreLibraryBackupText(rawText) {
+      const parsed = parseLibraryBackupPayload(rawText);
+      const ok = await confirmAction(
+        `Restore backup with ${parsed.bookCount} linked book(s) and ${parsed.sessionCount} session(s)? This replaces storygraph-map.json and reading-history.json on your SD card.`
+      );
+      if (!ok) return;
+      mapData = parsed.mapData;
+      delete mapData.historyArchives;
+      historyData = parsed.historyData;
+      for (const k of Object.keys(loadedHistoryArchives)) delete loadedHistoryArchives[k];
+      applyPrefsFromMap();
+      await saveMapData();
+      await saveHistoryData();
+      cachedBookRows = null;
+      renderAll();
+      setBanner(`Restored ${parsed.bookCount} book(s) and ${parsed.sessionCount} session(s) from backup.`, 'ok');
+    }
+
+    async function handleBackupFileSelect(e) {
+      const file = e && e.target && e.target.files && e.target.files[0];
+      if (!file) return;
+      await runExclusive('Restoring SD backup...', async () => {
+        const text = await readFileAsText(file);
+        await restoreLibraryBackupText(text);
+      });
+    }
+
+    async function pruneSkippedHistoryAction() {
+      const skippedCount = countSkippedSessions(historyData);
+      if (skippedCount === 0) {
+        setBanner('No skipped sessions to prune.', 'muted');
+        return;
+      }
+      const ok = await confirmAction(
+        `Permanently remove ${skippedCount} skipped session(s) from reading-history.json? (Cannot be undone.)`
+      );
+      if (!ok) return;
+      await runExclusive('Pruning skipped sessions...', async () => {
+        const res = pruneSkippedSessions(historyData);
+        historyData = res.history;
+        await saveHistoryData();
+        renderAll();
+        setBanner(`Pruned ${res.prunedCount} skipped session(s) from reading-history.json.`, 'ok');
+      });
     }
 
     function importSettingsFromText(raw) {
@@ -3211,16 +4015,7 @@
       const file = e && e.target && e.target.files && e.target.files[0];
       if (!file) return;
       try {
-        const text =
-          typeof file.text === 'function'
-            ? await file.text()
-            : await new Promise((resolve, reject) => {
-                const reader = new FileReader();
-                reader.onload = () => resolve(String(reader.result || ''));
-                reader.onerror = () => reject(reader.error || new Error('Failed to read file'));
-                reader.readAsText(file);
-              });
-        importSettingsFromText(text);
+        importSettingsFromText(await readFileAsText(file));
       } catch (err) {
         setBanner('Failed to read settings file: ' + (err && err.message ? err.message : err), 'err');
       }
@@ -3247,17 +4042,7 @@
         return;
       }
       try {
-        let text = '';
-        if (typeof file.text === 'function') {
-          text = await file.text();
-        } else if (typeof FileReader !== 'undefined') {
-          text = await new Promise((resolve, reject) => {
-            const reader = new FileReader();
-            reader.onload = () => resolve(String(reader.result || ''));
-            reader.onerror = () => reject(reader.error || new Error('Failed to read file'));
-            reader.readAsText(file);
-          });
-        }
+        const text = await readFileAsText(file);
         if (ta) ta.value = text;
         if (statusEl) {
           statusEl.textContent = `Loaded ${file.name || 'file'} (${text.length} chars) — click Import`;
@@ -3345,20 +4130,76 @@
       if (owInput) owInput.checked = overwriteLowerInBatch;
       if (jnInput) jnInput.checked = includeJournalNotes;
       if (dlInput) dlInput.value = deviceLabel || DEFAULT_DEVICE_LABEL;
+      const sortEl = $('#sg-book-sort');
+      if (sortEl) sortEl.value = VALID_SORTS.includes(bookSort) ? bookSort : 'smart';
       syncViewToggle();
       updateCookieBadge();
       updateJournalNotePreview();
     }
 
-    function renderHeaderStats() {
+    function renderReadingStats(rows) {
+      const badgeEl = $('#sg-stats-badge');
+      const bodyEl = $('#sg-stats-body');
+      const archYears = getArchivedYearsList();
+      const sgGoalYears = Object.keys(storygraphGoals || {});
+      const targetHist = getCombinedHistoryForTarget(statsSelectedYear || String(new Date().getFullYear()));
+      const stats = computeReadingStats(rows, targetHist, {
+        year: statsSelectedYear || undefined,
+        extraYears: Array.from(new Set([...archYears, ...sgGoalYears]))
+      });
+      if (!statsSelectedYear && stats.year) statsSelectedYear = stats.year;
+
+      const timeLabel = formatDuration(stats.totalSeconds) || '0m';
+      const yearTag = stats.year === 'all' ? 'All Time' : stats.year;
+      const sgGoalObj = stats.year !== 'all' && storygraphGoals ? storygraphGoals[stats.year] : null;
+      if (badgeEl) {
+        const streakPart = stats.currentStreak > 0 ? ` · ${stats.currentStreak}d streak` : '';
+        if (stats.booksRead === 0 && stats.totalSeconds === 0 && stats.pagesRead === 0 && sgGoalObj) {
+          const g = sgGoalObj.pages || sgGoalObj.books || sgGoalObj.hours;
+          const unit = sgGoalObj.pages ? 'pages' : sgGoalObj.books ? 'books' : 'hrs';
+          badgeEl.textContent = g ? `${yearTag}: ${g.current.toLocaleString()} / ${g.target.toLocaleString()} ${unit}` : 'Goals synced';
+        } else {
+          badgeEl.textContent =
+            stats.booksRead === 0 && stats.totalSeconds === 0 && stats.pagesRead === 0
+              ? 'No reading data yet'
+              : `${yearTag}: ${stats.booksRead} read · ${timeLabel}${streakPart}`;
+        }
+      }
+      if (!bodyEl) return;
+      bodyEl.innerHTML = renderReadingStatsHtml(stats, {
+        yearlyGoals,
+        storygraphGoals,
+        profileUrl: storygraphProfileUrl,
+        formatDuration
+      });
+    }
+
+    function renderHeaderStats(precomputedRows) {
       const statsEl = $('#sg-header-stats');
-      const rows = buildBookRows();
-      const readingCount = rows.filter((r) => classifyBookRow(r) === 'reading').length;
-      const readCount = rows.filter((r) => classifyBookRow(r) === 'read').length;
-      const dnfCount = rows.filter((r) => classifyBookRow(r) === 'dnf').length;
-      const unlinkedCount = rows.filter((r) => classifyBookRow(r) === 'unlinked').length;
-      const pendingCount = getPendingSyncRows(rows).length;
-      const pendingDatesCount = getDateSyncCandidateRows(rows).length;
+      const rows = Array.isArray(precomputedRows)
+        ? precomputedRows
+        : (cachedBookRows || (cachedBookRows = buildBookRows()));
+      let readingCount = 0;
+      let toReadCount = 0;
+      let readCount = 0;
+      let dnfCount = 0;
+      let unlinkedCount = 0;
+      let pendingCount = 0;
+      let pendingDatesCount = 0;
+      let missingMetaCount = 0;
+      for (const r of rows) {
+        const cls = classifyBookRow(r);
+        if (cls === 'reading') readingCount++;
+        else if (cls === 'to-read') toReadCount++;
+        else if (cls === 'read') readCount++;
+        else if (cls === 'dnf') dnfCount++;
+        else unlinkedCount++;
+        if (isRowNeedsSync(r)) pendingCount++;
+        if (isRowNeedsDateSync(r)) pendingDatesCount++;
+        if (r && r.mapping && r.mapping.bookId && (!r.mapping.coverUrl || resolveBookPageCount(r) <= 0)) {
+          missingMetaCount++;
+        }
+      }
       if (statsEl) {
         const warn = outboxBytes >= OUTBOX_WARN_BYTES ? ' (near 4 KB cap!)' : '';
         const showOutboxInHeader = outboxBytes >= Math.floor(OUTBOX_LIMIT_BYTES / 2);
@@ -3367,7 +4208,9 @@
             ? `0 books · outbox ${outboxBytes}/${OUTBOX_LIMIT_BYTES} B${warn}`
             : '0 books tracked yet';
         } else {
-          const parts = [`${readingCount} reading`, `${readCount} read`];
+          const parts = [`${readingCount} reading`];
+          if (toReadCount) parts.push(`${toReadCount} TBR`);
+          parts.push(`${readCount} read`);
           if (dnfCount) parts.push(`${dnfCount} DNF`);
           if (unlinkedCount) parts.push(`${unlinkedCount} unlinked`);
           if (showOutboxInHeader) parts.push(`outbox ${outboxBytes}/${OUTBOX_LIMIT_BYTES} B${warn}`);
@@ -3402,6 +4245,7 @@
         const counts = {
           all: rows.length,
           reading: readingCount,
+          'to-read': toReadCount,
           'needs-sync': pendingCount,
           read: readCount,
           dnf: dnfCount,
@@ -3410,6 +4254,7 @@
         const labels = {
           all: 'All',
           reading: 'Reading',
+          'to-read': 'To Be Read',
           'needs-sync': 'Needs Sync',
           read: 'Read',
           dnf: 'DNF',
@@ -3451,6 +4296,44 @@
         syncDatesBtn.textContent = pendingDatesCount > 0 ? `Sync Dates (${pendingDatesCount})` : 'Sync Dates';
         setBtnDisabled(syncDatesBtn, pendingDatesCount === 0);
       }
+      const fillMissingBtn = $('#sg-fill-missing');
+      if (fillMissingBtn) {
+        fillMissingBtn.textContent = `Fill Missing (${missingMetaCount})`;
+        setBtnDisabled(fillMissingBtn, missingMetaCount === 0);
+      }
+      const storageHealthEl = $('#sg-storage-health');
+      if (storageHealthEl) {
+        const highFile = Math.max(mapBytes, historyBytes);
+        const capNote =
+          highFile >= PLUGIN_FILE_LIMIT_BYTES
+            ? ' (over 256 KB cap!)'
+            : highFile >= PLUGIN_FILE_WARN_BYTES
+              ? ' (near 256 KB cap)'
+              : '';
+        const archList = getArchivedYearsList();
+        const archNote = archList.length > 0 ? ` · Archives: ${archList.join(', ')}` : '';
+        storageHealthEl.textContent = `Storage: Map ${formatByteSize(mapBytes)} · History ${formatByteSize(historyBytes)} / 256 KB · Outbox ${formatByteSize(outboxBytes)}${capNote}${archNote}`;
+        storageHealthEl.className =
+          highFile >= PLUGIN_FILE_LIMIT_BYTES
+            ? 'sg-err'
+            : highFile >= PLUGIN_FILE_WARN_BYTES
+              ? 'sg-warn'
+              : 'sg-muted';
+      }
+      const archiveYearsBtn = $('#sg-archive-years');
+      if (archiveYearsBtn) {
+        const archTotal = countArchivableSessions(historyData, String(new Date().getFullYear()));
+        archiveYearsBtn.textContent = `Archive Old Years (${archTotal})`;
+        setBtnDisabled(archiveYearsBtn, archTotal === 0);
+      }
+      const pruneSkippedBtn = $('#sg-prune-skipped');
+      if (pruneSkippedBtn) {
+        const skippedTotal = countSkippedSessions(historyData);
+        pruneSkippedBtn.textContent = `Prune Skipped (${skippedTotal})`;
+        setBtnDisabled(pruneSkippedBtn, skippedTotal === 0);
+      }
+      renderReadingStats(rows);
+      updateSettingsDot();
     }
 
     function bookMonogram(title) {
@@ -3468,13 +4351,22 @@
       return 'BK';
     }
 
+    function setMenuOpenClasses(menuEl, isOpen) {
+      if (!menuEl || typeof menuEl.closest !== 'function') return;
+      const card = menuEl.closest('.sg-book');
+      if (card && card.classList) card.classList.toggle('sg-menu-open', Boolean(isOpen));
+      const shelf = menuEl.closest('.sg-case-shelf');
+      if (shelf && shelf.classList) shelf.classList.toggle('sg-shelf-menu-open', Boolean(isOpen));
+      const sec = menuEl.closest('details.sg-section');
+      if (sec && sec.classList) sec.classList.toggle('sg-section-menu-open', Boolean(isOpen));
+    }
+
     function closeOpenMenus(exceptEl) {
       if (!container) return;
       for (const m of container.querySelectorAll('details.sg-menu')) {
         if (m !== exceptEl && m.open) {
           m.open = false;
-          const card = typeof m.closest === 'function' ? m.closest('.sg-book') : null;
-          if (card && card.classList) card.classList.remove('sg-menu-open');
+          setMenuOpenClasses(m, false);
         }
       }
     }
@@ -3485,11 +4377,16 @@
         m && m.lastSyncedPercent !== null && m.lastSyncedPercent !== undefined
           ? `${m.lastSyncedPercent}%`
           : '—';
+      const realHistSessions = getBookHistorySessions(historyData, row);
+      const realHistDays = getBookHistoryDays(historyData, row);
+      const histItems = getBookDisplayHistorySessions(historyData, row);
+      const pace = computeBookReadingPace(row, realHistSessions);
       const dur = formatDuration(row.durationSeconds);
       const fallbackDate = formatHumanDate(row.lastReadTs);
       const dateRange = formatHumanDateRange(row.startDate, row.lastDate, fallbackDate);
       const extraMetaParts = [
         dur ? `${esc(dur)} read` : '',
+        pace ? esc(pace.etaLabel) : '',
         row.pagesTurned ? `${row.pagesTurned} pp` : '',
         dateRange ? `<span class="sg-nowrap">read ${esc(dateRange)}</span>` : '',
         !m && row.staged ? 'Added from SD · link to Mark Read or pre-link' : ''
@@ -3501,6 +4398,7 @@
         [
           row.author || '',
           dur ? `${dur} read` : '',
+          pace ? pace.summary : '',
           row.pagesTurned ? `${row.pagesTurned} pp` : '',
           dateRange ? `read ${dateRange}` : ''
         ]
@@ -3517,6 +4415,8 @@
           pill = '<span class="sg-pill sg-pill-muted">Paused</span>';
         } else if (m.status === 'did-not-finish') {
           pill = '<span class="sg-pill sg-pill-muted">DNF</span>';
+        } else if (m.status === 'to-read' && !(row.devicePercent > 0)) {
+          pill = '<span class="sg-pill sg-pill-muted">To Be Read</span>';
         } else if (row.devicePercent !== null && row.devicePercent === 100) {
           pill = '<span class="sg-pill sg-pill-ready">100% — Ready</span>';
         } else if (row.devicePercent !== null && row.devicePercent === m.lastSyncedPercent && isRowNeedsSync(row)) {
@@ -3525,8 +4425,6 @@
           pill = '<span class="sg-pill sg-pill-done">Up to date</span>';
         } else if (row.devicePercent !== null) {
           pill = '<span class="sg-pill sg-pill-pending">Needs sync</span>';
-        } else if (m.status === 'to-read') {
-          pill = '<span class="sg-pill sg-pill-muted">To Read</span>';
         } else {
           pill = '<span class="sg-pill sg-pill-muted">Linked</span>';
         }
@@ -3536,14 +4434,19 @@
         m && isRowNeedsDateSync(row)
           ? '<span class="sg-pill sg-pill-dates" title="Device start/finish dates not yet pushed to StoryGraph">Dates unsynced</span>'
           : '';
+      const folderHintLabel =
+        folderHint === 'paused' ? 'Paused' : folderHint === 'did-not-finish' ? 'DNF' : folderHint === 'to-read' ? 'To-Read' : '';
+      const hasFolderHint = Boolean(m && folderHintLabel && m.status !== folderHint);
       const statusExtraPills =
         (m && m.status === 'rereading' ? '<span class="sg-pill sg-pill-dates">Rereading</span>' : '') +
-        (m && (folderHint === 'paused' || folderHint === 'did-not-finish') && m.status !== folderHint
-          ? `<span class="sg-pill sg-pill-dates" title="Book is inside /${folderHint === 'paused' ? 'Paused' : 'DNF'}/ on SD card">In /${folderHint === 'paused' ? 'Paused' : 'DNF'}/</span>`
+        (hasFolderHint
+          ? `<span class="sg-pill sg-pill-dates" title="Book is inside /${folderHintLabel}/ on SD card">In /${folderHintLabel}/</span>`
           : '');
 
-      const hasHint = Boolean(m && (folderHint === 'paused' || folderHint === 'did-not-finish') && m.status !== folderHint);
+      const hasHint = hasFolderHint;
       const needsAction = Boolean(m && (isRowNeedsSync(row) || (row.devicePercent === 100 && m.status !== 'read')));
+      const menuItem = (cls, attrs, label) =>
+        `<button type="button" class="sg-btn sg-menu-item${cls ? ' ' + cls : ''}" role="menuitem" ${attrs}>${label}</button>`;
       let actionsHtml = '';
       if (m) {
         const isOpen = activeLinkKey === row.key;
@@ -3553,36 +4456,48 @@
           ? 'Push current device progress to StoryGraph'
           : 'Re-check status &amp; sync dates on StoryGraph';
         const k = esc(row.key);
-        const menuItem = (cls, attrs, label) =>
-          `<button type="button" class="sg-btn sg-menu-item${cls ? ' ' + cls : ''}" role="menuitem" ${attrs}>${label}</button>`;
         const dnfCls = folderHint === 'did-not-finish' ? 'sg-btn-primary' : '';
         const pauseCls = folderHint === 'paused' ? 'sg-btn-primary' : '';
+        const toReadCls = folderHint === 'to-read' ? 'sg-btn-primary' : '';
         const markReadItem =
           m.status === 'read'
             ? ''
             : menuItem('', `data-act="mark-read" data-key="${k}" title="Mark this book Read (100%) on StoryGraph"`, 'Mark Read');
+        const toReadItem =
+          m.status === 'to-read'
+            ? ''
+            : menuItem(toReadCls, `data-act="mark-to-read" data-key="${k}" title="Move to To Be Read on StoryGraph"`, 'To Be Read');
         let statusItems = '';
         if (m.status === 'read') {
           statusItems = menuItem('', `data-act="start-reread" data-key="${k}" title="Start a reread on StoryGraph"`, 'Start Reread');
+        } else if (m.status === 'to-read') {
+          statusItems =
+            menuItem('', `data-act="resume-reading" data-key="${k}" title="Start reading on StoryGraph"`, 'Start Reading') +
+            markReadItem +
+            menuItem(dnfCls, `data-act="mark-dnf" data-key="${k}" title="Mark as Did Not Finish (DNF) on StoryGraph"`, 'DNF');
         } else if (m.status === 'paused') {
           statusItems =
             menuItem('', `data-act="resume-reading" data-key="${k}" title="Resume reading on StoryGraph"`, 'Resume') +
             markReadItem +
-            menuItem(dnfCls, `data-act="mark-dnf" data-key="${k}" title="Mark as Did Not Finish (DNF) on StoryGraph"`, 'DNF');
+            menuItem(dnfCls, `data-act="mark-dnf" data-key="${k}" title="Mark as Did Not Finish (DNF) on StoryGraph"`, 'DNF') +
+            toReadItem;
         } else if (m.status === 'did-not-finish') {
           statusItems =
             menuItem('', `data-act="resume-reading" data-key="${k}" title="Resume reading on StoryGraph"`, 'Resume') +
-            markReadItem;
+            markReadItem +
+            toReadItem;
         } else {
           statusItems =
             markReadItem +
             menuItem(pauseCls, `data-act="mark-paused" data-key="${k}" title="Mark as Paused on StoryGraph"`, 'Pause') +
-            menuItem(dnfCls, `data-act="mark-dnf" data-key="${k}" title="Mark as Did Not Finish (DNF) on StoryGraph"`, 'DNF');
+            menuItem(dnfCls, `data-act="mark-dnf" data-key="${k}" title="Mark as Did Not Finish (DNF) on StoryGraph"`, 'DNF') +
+            toReadItem;
         }
         const menuPopHtml =
           statusItems +
           '<div class="sg-menu-sep" role="separator"></div>' +
           menuItem('', `data-act="pull-status" data-key="${k}" title="Pull current shelf status, progress, cover, and dates from StoryGraph"`, 'Pull Status') +
+          menuItem('', `data-act="set-pages" data-key="${k}" title="Manually set or clear page count (scales 3D book thickness)"`, 'Set Pages') +
           menuItem('', `data-act="toggle-link" data-key="${k}" title="Switch to a different StoryGraph edition without unlinking"`, isOpen ? 'Close Linker' : 'Change Edition') +
           '<div class="sg-menu-sep" role="separator"></div>' +
           menuItem('sg-btn-danger', `data-act="unlink" data-key="${k}" title="Unlink from StoryGraph"`, 'Unlink');
@@ -3595,14 +4510,22 @@
       } else {
         const isOpen = activeLinkKey === row.key;
         const k = esc(row.key);
+        const crMatch = isOpen ? null : findCurrentReadSuggestion(row, getQuickLinkCandidates());
+        const setPagesItem = menuItem('', `data-act="set-pages" data-key="${k}" title="Manually set page count (scales 3D book thickness)"`, 'Set Pages');
+        const toggleLinkItem = crMatch
+          ? menuItem('', `data-act="toggle-link" data-key="${k}"`, 'Link Book')
+          : '';
         const unlinkedMenuItem = row.staged
           ? `<button type="button" class="sg-btn sg-menu-item" role="menuitem" data-act="remove-staged" data-key="${k}">Remove</button>`
           : `<button type="button" class="sg-btn sg-menu-item" role="menuitem" data-act="ignore-book" data-key="${k}" title="Hide this book from the list (can be restored under Tools &amp; Preferences)">Ignore</button>`;
+        const primaryUnlinkedBtn = crMatch
+          ? sgBtn('sg-btn-sm sg-btn-primary', `data-act="quick-link" data-key="${k}" data-bookid="${esc(crMatch.bookId)}" title="One-click link to ${esc(crMatch.title)}"`, 'Quick Link')
+          : sgBtn('sg-btn-sm sg-btn-primary', `data-act="toggle-link" data-key="${k}"`, isOpen ? 'Close Linker' : 'Link Book');
         actionsHtml =
-          sgBtn('sg-btn-sm sg-btn-primary', `data-act="toggle-link" data-key="${k}"`, isOpen ? 'Close Linker' : 'Link Book') +
+          primaryUnlinkedBtn +
           `<details class="sg-menu" data-menu-key="${k}">` +
             `<summary class="sg-btn sg-btn-sm sg-menu-btn" title="More book options" aria-label="More options">⋯</summary>` +
-            `<div class="sg-menu-pop" role="menu">${unlinkedMenuItem}</div>` +
+            `<div class="sg-menu-pop" role="menu">${toggleLinkItem}${setPagesItem}${unlinkedMenuItem}</div>` +
           `</details>`;
       }
 
@@ -3614,7 +4537,7 @@
         const isSearching = searchingKey === row.key;
         const hasSearched = Object.prototype.hasOwnProperty.call(searchResultsByKey, row.key);
         const results = searchResultsByKey[row.key] || [];
-        const crHtml = currentReads.length
+        const crPart = currentReads.length
           ? '<div class="sg-subsec"><strong>Quick link from Current Reads:</strong><div class="sg-chip-list">' +
             currentReads
               .map(
@@ -3626,6 +4549,20 @@
               .join('') +
             '</div></div>'
           : '';
+        const toReadPart = toReadBooks.length
+          ? '<div class="sg-subsec"><strong>Quick link from To-Read:</strong><div class="sg-chip-list">' +
+            toReadBooks
+              .slice(0, 12)
+              .map(
+                (tr) => {
+                  const isCurrent = isChanging && tr.bookId === m.bookId;
+                  return sgBtn('sg-btn-sm', `data-act="pick-cr" data-key="${esc(row.key)}" data-bookid="${esc(tr.bookId)}"${isCurrent ? ' disabled' : ''}`, `${esc(tr.title)}${tr.author ? ' — ' + esc(tr.author) : ''}${isCurrent ? ' (Current)' : ''}`);
+                }
+              )
+              .join('') +
+            '</div></div>'
+          : '';
+        const crHtml = crPart + toReadPart;
 
         let resHtml = '';
         if (isSearching) {
@@ -3640,7 +4577,7 @@
                 const btnLabel = isCurrent ? 'Current' : isChanging ? 'Switch' : 'Link';
                 const resCover = r.coverUrl ? normalizeCoverUrl(r.coverUrl) : '';
                 const resThumbHtml = resCover
-                  ? `<img class="sg-res-cover" src="${esc(resCover)}" alt="" loading="lazy" referrerpolicy="no-referrer" />`
+                  ? `<img class="sg-res-cover" src="${esc(resCover)}" alt="" loading="lazy" decoding="async" referrerpolicy="no-referrer" />`
                   : '';
                 return (
                   `<div class="sg-res-row"><div class="sg-res-info">${resThumbHtml}<div><strong>${esc(r.title)}</strong> <span class="sg-muted">by ${esc(r.author)}${r.pages ? ' · ' + r.pages + ' pp' : ''}${r.format ? ' · ' + esc(r.format) : ''}</span></div></div>` +
@@ -3733,9 +4670,6 @@
             `</div>`
           : '';
 
-      const realHistSessions = getBookHistorySessions(historyData, row);
-      const realHistDays = getBookHistoryDays(historyData, row);
-      const histItems = getBookDisplayHistorySessions(historyData, row);
       let historyHtml = '';
       if (histItems.length > 0) {
         const activeHistSessions = realHistSessions.filter((s) => s.syncStatus !== 'skipped');
@@ -3927,6 +4861,10 @@
         const journalLinkHtml = m
           ? `<a class="sg-journal-link" href="${BASE_URL}/journal?book_id=${enc(m.bookId)}" target="_blank" rel="noopener noreferrer" title="Open this book's Reading Journal on StoryGraph">Open Journal<span class="sg-ext" aria-hidden="true">↗</span></a>`
           : '';
+        const reviewLinkHtml =
+          m && m.status === 'read'
+            ? `<a class="sg-journal-link" href="${BASE_URL}/books/${enc(m.bookId)}" target="_blank" rel="noopener noreferrer" title="Rate or review this book on The StoryGraph">Rate / Review<span class="sg-ext" aria-hidden="true">↗</span></a>`
+            : '';
         const cleanJournalBtnHtml = m
           ? sgBtn('sg-btn-sm sg-btn-ghost', `data-act="clean-journal" data-key="${esc(row.key)}" title="Scan and clean stray 0% or duplicate 100% entries in this book's StoryGraph journal"`, 'Clean Journal')
           : '';
@@ -3935,8 +4873,8 @@
             ? sgBtn('sg-btn-sm', `data-act="sync-journal" data-key="${esc(row.key)}" title="Post unsynced reading sessions to StoryGraph Reading Journal"`, `Sync Journal (${unsyncedHistCount})`)
             : '';
         const histBtnHtml =
-          journalLinkHtml || quotesBtnHtml || cleanJournalBtnHtml || syncJournalBtnHtml
-            ? `<div class="sg-history-foot">${journalLinkHtml}<div class="sg-row">${quotesBtnHtml}${cleanJournalBtnHtml}${syncJournalBtnHtml}</div></div>`
+          journalLinkHtml || reviewLinkHtml || quotesBtnHtml || cleanJournalBtnHtml || syncJournalBtnHtml
+            ? `<div class="sg-history-foot"><div class="sg-row">${journalLinkHtml}${reviewLinkHtml}</div><div class="sg-row">${quotesBtnHtml}${cleanJournalBtnHtml}${syncJournalBtnHtml}</div></div>`
             : '';
         const unsyncedBadge =
           reconcileCount > 0
@@ -3969,47 +4907,64 @@
                 ? ` · ${totalDurLabel} ${durWord}`
                 : '') + skippedNote;
         const histDayLabel = `${dayCount} day${dayCount === 1 ? '' : 's'}`;
-        const histFullText = `Reading history · ${histDayLabel}${sessSummary}`;
+        const paceNote = pace ? ` · ${pace.summary}` : '';
+        const histFullText = `Reading history · ${histDayLabel}${sessSummary}${paceNote}`;
         historyHtml =
           `<details class="sg-history" data-history-key="${esc(row.key)}"${historyOpenByKey[row.key] ? ' open' : ''}>` +
-            `<summary class="sg-history-sum"><span class="sg-history-label" title="${esc(histFullText)}"><span class="sg-history-prefix">Reading history · </span>${histDayLabel}<span class="sg-history-extra">${esc(sessSummary)}</span></span>${unsyncedBadge}</summary>` +
+            `<summary class="sg-history-sum"><span class="sg-history-label" title="${esc(histFullText)}"><span class="sg-history-prefix">Reading history · </span>${histDayLabel}<span class="sg-history-extra">${esc(sessSummary + paceNote)}</span></span>${unsyncedBadge}</summary>` +
             `<div class="sg-history-list">${rowsHtml}${histBtnHtml}${quotesBoxHtml}</div>` +
           `</details>`;
+      } else if (m && m.bookId && m.status === 'read') {
+        historyHtml =
+          `<div class="sg-history-foot" style="border-top:1px dashed var(--b);padding-top:6px"><a class="sg-journal-link" href="${BASE_URL}/books/${enc(m.bookId)}" target="_blank" rel="noopener noreferrer" title="Rate or review this book on The StoryGraph">Rate / Review<span class="sg-ext" aria-hidden="true">↗</span></a></div>`;
       }
 
       const coverUrl = m && m.coverUrl ? normalizeCoverUrl(m.coverUrl) : '';
       const monogram = bookMonogram(row.title);
+      const pageCount = resolveBookPageCount(row);
+      const pageThick = computeBookPageThickness(pageCount);
+      const pageCountSuffix = pageCount > 0 ? ` (${pageCount} pp)` : '';
+      const pageVars = `--sg-pages:${pageThick.shelfPx}px;--sg-case-pages:${pageThick.casePx}px;--sg-list-pages:${pageThick.listPx}px`;
+      const pageDataAttrs = ` data-pages="${pageCount}"${pageThick.isEstimated ? ' data-pages-estimated="true"' : ''}`;
       const coverWrapCls = 'sg-cover-wrap' + (coverUrl ? '' : ' sg-cover-empty');
       const coverInnerHtml = coverUrl
-        ? `<img class="sg-cover-img" src="${esc(coverUrl)}" alt="${esc(row.title)} cover" loading="lazy" referrerpolicy="no-referrer" /><span class="sg-cover-ph sg-cover-ph-hidden" aria-hidden="true">${esc(monogram)}</span>`
+        ? `<img class="sg-cover-img" src="${esc(coverUrl)}" alt="${esc(row.title)} cover" loading="lazy" decoding="async" referrerpolicy="no-referrer" /><span class="sg-cover-ph sg-cover-ph-hidden" aria-hidden="true">${esc(monogram)}</span>`
         : `<span class="sg-cover-ph" title="${m ? 'Book cover loads on Pull Status or Sync' : 'Link to StoryGraph to show book cover'}">${esc(monogram)}</span>`;
       const coverHtml =
         m && m.bookId
-          ? `<a class="${coverWrapCls}" href="${BASE_URL}/books/${enc(m.bookId)}" target="_blank" rel="noopener noreferrer" title="Open ${esc(row.title)} on The StoryGraph">${coverInnerHtml}</a>`
+          ? `<a class="${coverWrapCls}" href="${BASE_URL}/books/${enc(m.bookId)}" target="_blank" rel="noopener noreferrer" title="Open ${esc(row.title)}${esc(pageCountSuffix)} on The StoryGraph">${coverInnerHtml}</a>`
           : `<div class="${coverWrapCls}">${coverInnerHtml}</div>`;
 
       const asSpine = Boolean(opts && opts.asSpine);
       const isSpineOpen =
         asSpine && (selectedSpineKey === row.key || activeLinkKey === row.key || Boolean(historyOpenByKey[row.key]));
+      const isShelfCard = !asSpine && activeLinkKey !== row.key && !historyOpenByKey[row.key];
       let spinePrefixHtml = '';
       if (asSpine) {
         const sp = computeBookSpineStyle(row);
         const spineStyle = `--sp-bg:${sp.bg};--sp-accent:${sp.accent};--sp-fg:${sp.text};--sp-foil:${sp.foil}`;
-        const spineTip = `${row.title || 'Untitled'}${row.author ? ' — ' + row.author : ''}`;
+        const spineTip = `${row.title || 'Untitled'}${row.author ? ' — ' + row.author : ''}${pageCountSuffix}`;
         const fbHtml =
           `<span class="sg-case-cover-fb${coverUrl ? ' sg-cover-ph-hidden' : ''}">` +
             `<span class="sg-case-fb-title">${esc(row.title)}</span>` +
             (row.author ? `<span class="sg-case-fb-author">${esc(row.author)}</span>` : '') +
           `</span>`;
         const tileInnerHtml = coverUrl
-          ? `<img class="sg-case-cover-img" src="${esc(coverUrl)}" alt="${esc(row.title)} cover" loading="lazy" referrerpolicy="no-referrer" />${fbHtml}`
+          ? `<img class="sg-case-cover-img" src="${esc(coverUrl)}" alt="${esc(row.title)} cover" loading="lazy" decoding="async" referrerpolicy="no-referrer" />${fbHtml}`
           : fbHtml;
-        const peekMeta = [syncedPct !== '—' ? syncedPct : '100%', dateRange || 'Read'].filter(Boolean).join(' · ');
+        const peekMeta = [
+          pageCount > 0 ? `${pageCount} pp` : '',
+          syncedPct !== '—' ? syncedPct : '100%',
+          dateRange || 'Read'
+        ].filter(Boolean).join(' · ');
         spinePrefixHtml =
           `<button type="button" class="sg-spine${isSpineOpen ? ' sg-spine-active' : ''}${needsAction ? ' sg-spine-needs-sync' : ''}"` +
-            ` data-spine-key="${esc(row.key)}" aria-expanded="${isSpineOpen ? 'true' : 'false'}"` +
+            ` data-spine-key="${esc(row.key)}"${pageDataAttrs} aria-expanded="${isSpineOpen ? 'true' : 'false'}"` +
             ` title="${esc(spineTip)}" style="${spineStyle}">` +
-            tileInnerHtml +
+            `<span class="sg-book-back sg-spine-back" aria-hidden="true"></span>` +
+            `<span class="sg-book-pages-top sg-spine-pages-top" aria-hidden="true"></span>` +
+            `<span class="sg-book-pages sg-spine-pages" aria-hidden="true"></span>` +
+            `<span class="sg-spine-face">${tileInnerHtml}</span>` +
           `</button>` +
           `<div class="sg-spine-peek" aria-hidden="true">` +
             `<div class="sg-peek-info">` +
@@ -4024,10 +4979,10 @@
         : '';
 
       return (
-        `<div class="sg-book${asSpine ? ' sg-spine-item' : ''}${isSpineOpen ? ' sg-spine-open' : ''}${activeLinkKey === row.key ? ' sg-linking' : ''}${historyOpenByKey[row.key] ? ' sg-history-open' : ''}${hasHint ? ' sg-has-hint' : ''}${needsAction ? ' sg-needs-sync' : ''}${flashKey === row.key ? ' sg-flash' : ''}" data-book-key="${esc(row.key)}">` +
+        `<div class="sg-book${asSpine ? ' sg-spine-item' : ''}${isSpineOpen ? ' sg-spine-open' : ''}${isShelfCard ? ' sg-shelf-card' : ''}${activeLinkKey === row.key ? ' sg-linking' : ''}${historyOpenByKey[row.key] ? ' sg-history-open' : ''}${hasHint ? ' sg-has-hint' : ''}${needsAction ? ' sg-needs-sync' : ''}${flashKey === row.key ? ' sg-flash' : ''}" data-book-key="${esc(row.key)}" style="${pageVars}">` +
           spinePrefixHtml +
           `<div class="sg-book-top">` +
-            `<div class="sg-cover-stage">${coverHtml}</div>` +
+            `<div class="sg-cover-stage"${pageDataAttrs}><span class="sg-book-back" aria-hidden="true"></span><span class="sg-book-pages-top" aria-hidden="true"></span><span class="sg-book-pages" aria-hidden="true"></span>${coverHtml}</div>` +
             `<div class="sg-shelf-plank" aria-hidden="true"></div>` +
             `<div class="sg-book-main">` +
               `<div class="sg-book-head">` +
@@ -4045,25 +5000,33 @@
       );
     }
 
-    function renderCaseDecorHtml() {
-      return (
-        '<div class="sg-case-decor" aria-hidden="true" title="Room to grow">' +
-          '<svg viewBox="0 0 36 48" width="42" height="56" fill="none">' +
-            '<path d="M18 28c-1-8-8-14-13-13 1 7 7 12 13 13z" fill="#6e9a82"/>' +
-            '<path d="M18 28c1-10 8-17 13-15-1 8-7 13-13 15z" fill="#527d66"/>' +
-            '<path d="M18 28c-2-11-1-19 1-23 3 5 4 13-1 23z" fill="#82ad95"/>' +
-            '<path d="M10 29h16l-2.2 17H12.2L10 29z" fill="#c26d48"/>' +
-            '<rect x="8.5" y="26.5" width="19" height="4" rx="1.5" fill="#d4805a"/>' +
-          '</svg>' +
-        '</div>'
-      );
-    }
-
     function renderReadBookcase(items) {
-      const total = items.length;
-      if (total === 0) return '';
+      if (!items || items.length === 0) return '';
+      const { years, hasUndated, counts } = groupReadRowsByYear(items);
+      if (readBookcaseYear !== 'all' && !(counts[readBookcaseYear] > 0)) {
+        readBookcaseYear = 'all';
+      }
+      const showYearBar = years.length >= 2 || (years.length >= 1 && hasUndated);
+      let yearBarHtml = '';
+      if (showYearBar) {
+        const chipOrder = ['all', ...years, ...(hasUndated ? ['undated'] : [])];
+        yearBarHtml =
+          `<div class="sg-case-years" role="group" aria-label="Filter read bookcase by year">` +
+            chipOrder
+              .map((yr) => {
+                const lbl = yr === 'all' ? 'All' : yr === 'undated' ? 'Undated' : yr;
+                const active = readBookcaseYear === yr;
+                return `<button type="button" class="sg-tab${active ? ' sg-tab-active' : ''}" data-read-year="${esc(yr)}" aria-pressed="${active ? 'true' : 'false'}">${esc(lbl)} (${counts[yr] || 0})</button>`;
+              })
+              .join('') +
+          `</div>`;
+      }
+      const filteredItems =
+        readBookcaseYear === 'all' ? items : items.filter((r) => getRowFinishYear(r) === readBookcaseYear);
+      const total = filteredItems.length;
+      if (total === 0) return yearBarHtml;
       const visibleCount = Math.min(total, readBookcaseLimit);
-      const visible = items.slice(0, visibleCount);
+      const visible = filteredItems.slice(0, visibleCount);
       const shelves = [];
       for (let i = 0; i < visible.length; i += READ_SPINES_PER_SHELF) {
         const chunk = visible.slice(i, i + READ_SPINES_PER_SHELF);
@@ -4085,7 +5048,7 @@
               `</div>` +
             `</div>`
           : '';
-      return shelves.join('') + moreHtml;
+      return yearBarHtml + shelves.join('') + moreHtml;
     }
 
     function findBookCardEl(listEl, key) {
@@ -4179,6 +5142,12 @@
             const card = typeof det.closest === 'function' ? det.closest('.sg-book') : null;
             if (card && card.classList) {
               card.classList.toggle('sg-history-open', Boolean(det.open));
+              card.classList.toggle(
+                'sg-shelf-card',
+                !card.classList.contains('sg-spine-item') &&
+                  !card.classList.contains('sg-linking') &&
+                  !card.classList.contains('sg-history-open')
+              );
               if (det.open) {
                 card.classList.add('sg-expanding');
                 const expandTimer = setTimeout(() => {
@@ -4215,21 +5184,17 @@
           }
           const menuKey = det.getAttribute('data-menu-key');
           if (menuKey) {
-            const card = typeof det.closest === 'function' ? det.closest('.sg-book') : null;
-            if (det.open) {
-              closeOpenMenus(det);
-              if (card && card.classList) card.classList.add('sg-menu-open');
-            } else if (card && card.classList) {
-              card.classList.remove('sg-menu-open');
-            }
+            if (det.open) closeOpenMenus(det);
+            setMenuOpenClasses(det, Boolean(det.open));
           }
         });
       }
     }
 
     function renderBooks(opts = {}) {
-      renderHeaderStats();
       const listEl = $('#sg-books-list');
+      const allRows = opts && opts.reuseRows && cachedBookRows ? cachedBookRows : (cachedBookRows = buildBookRows());
+      renderHeaderStats(allRows);
       if (!listEl) return;
       syncViewToggle();
       const anchorKey = opts && opts.anchorKey ? opts.anchorKey : null;
@@ -4240,7 +5205,6 @@
           prevTop = prevEl.getBoundingClientRect().top;
         }
       }
-      const allRows = buildBookRows();
 
       if (allRows.length === 0) {
         listEl.innerHTML =
@@ -4264,14 +5228,34 @@
         sort: bookSort
       });
 
+      const quickMatches =
+        (activeFilter === 'all' || activeFilter === 'unlinked' || activeFilter === 'to-read') && !bookSearchQuery.trim()
+          ? findAllCurrentReadMatches(allRows, getQuickLinkCandidates())
+          : [];
+      const quickBarHtml =
+        quickMatches.length >= 2
+          ? `<div class="sg-quick-bar"><span><strong>${quickMatches.length} unlinked books</strong> match your StoryGraph shelves.</span><button type="button" class="sg-btn sg-btn-sm sg-btn-primary" data-quick-all="1">Quick Link All (${quickMatches.length})</button></div>`
+          : '';
+
       if (filtered.length === 0) {
         const qTrim = bookSearchQuery.trim();
-        const msg = qTrim
-          ? `No books match "${esc(qTrim)}".`
-          : 'No books in this category.';
-        listEl.innerHTML =
-          `<div class="sg-empty-card sg-empty-inline"><span class="sg-muted">${msg}</span>` +
-          `<button type="button" class="sg-btn sg-btn-sm" data-empty-act="reset-filter">${qTrim ? 'Clear search' : 'Show all books'}</button></div>`;
+        if (activeFilter === 'to-read' && !qTrim) {
+          listEl.innerHTML =
+            quickBarHtml +
+            `<div class="sg-empty-card sg-empty-inline"><span class="sg-muted">No books in To Be Read yet.</span>` +
+            `<div class="sg-row" style="justify-content:center">` +
+              `<button type="button" class="sg-btn sg-btn-sm sg-btn-primary" data-empty-act="fetch-toread">Fetch To-Read</button>` +
+              `<button type="button" class="sg-btn sg-btn-sm" data-empty-act="open-sd">Browse SD Library</button>` +
+              `<button type="button" class="sg-btn sg-btn-sm" data-empty-act="reset-filter">Show all books</button>` +
+            `</div></div>`;
+        } else {
+          const msg = qTrim
+            ? `No books match "${esc(qTrim)}".`
+            : 'No books in this category.';
+          listEl.innerHTML =
+            `<div class="sg-empty-card sg-empty-inline"><span class="sg-muted">${msg}</span>` +
+            `<button type="button" class="sg-btn sg-btn-sm" data-empty-act="reset-filter">${qTrim ? 'Clear search' : 'Show all books'}</button></div>`;
+        }
         linkerEnterKey = null;
         resultsEnterKey = null;
         flashKey = null;
@@ -4280,15 +5264,25 @@
 
       if (activeFilter === 'all' && !bookSearchQuery.trim()) {
         const readingRows = filtered.filter((r) => classifyBookRow(r) === 'reading');
+        const toReadRows = filtered.filter((r) => classifyBookRow(r) === 'to-read');
         const unlinkedRows = filtered.filter((r) => classifyBookRow(r) === 'unlinked');
         const readRows = filtered.filter((r) => classifyBookRow(r) === 'read');
         const dnfRows = filtered.filter((r) => classifyBookRow(r) === 'dnf');
         const unlinkedPriority = unlinkedRows.some((r) => r.staged);
+        const toReadSec = {
+          key: 'to-read',
+          label: 'To Be Read',
+          items: toReadRows,
+          open: sectionOpenState['to-read'] !== false
+        };
         const readSec = {
           key: 'read',
           label: 'Read',
           items: readRows,
-          open: sectionOpenState.read === null ? (readingRows.length === 0 && unlinkedRows.length === 0) : Boolean(sectionOpenState.read)
+          open:
+            sectionOpenState.read === null
+              ? readingRows.length === 0 && toReadRows.length === 0 && unlinkedRows.length === 0
+              : Boolean(sectionOpenState.read)
         };
         const dnfSec = {
           key: 'dnf',
@@ -4296,24 +5290,28 @@
           items: dnfRows,
           open:
             sectionOpenState.dnf === null
-              ? readingRows.length === 0 && unlinkedRows.length === 0 && readRows.length === 0
+              ? readingRows.length === 0 && toReadRows.length === 0 && unlinkedRows.length === 0 && readRows.length === 0
               : Boolean(sectionOpenState.dnf)
         };
         const sections = unlinkedPriority
           ? [
               { key: 'unlinked', label: 'Unlinked & From SD', items: unlinkedRows, open: sectionOpenState.unlinked !== false },
               { key: 'reading', label: 'Currently Reading', items: readingRows, open: sectionOpenState.reading !== false },
+              toReadSec,
               readSec,
               dnfSec
             ]
           : [
               { key: 'reading', label: 'Currently Reading', items: readingRows, open: sectionOpenState.reading !== false },
+              toReadSec,
               { key: 'unlinked', label: 'Unlinked & From SD', items: unlinkedRows, open: sectionOpenState.unlinked !== false },
               readSec,
               dnfSec
             ];
 
-        listEl.innerHTML = sections
+        listEl.innerHTML =
+          quickBarHtml +
+          sections
           .filter((s) => s.items.length > 0)
           .map((s) => {
             const isReadCase = s.key === 'read';
@@ -4333,7 +5331,7 @@
         listEl.innerHTML = `<div class="sg-shelf-grid sg-bookcase">${renderReadBookcase(filtered)}</div>`;
         wireBookDetails(listEl);
       } else {
-        listEl.innerHTML = `<div class="sg-shelf-grid">${filtered.map(renderBookCard).join('')}</div>`;
+        listEl.innerHTML = quickBarHtml + `<div class="sg-shelf-grid">${filtered.map(renderBookCard).join('')}</div>`;
         wireBookDetails(listEl);
       }
 
@@ -4456,54 +5454,68 @@
       } else if (sdBrowserEntries.length === 0) {
         bodyHtml = `<p class="sg-muted">No subfolders or supported books in this folder.</p>`;
       } else {
-        const itemsHtml = sdBrowserEntries
-          .map((entry) => {
-            const fullPath = joinSdPath(sdBrowserPath, entry.name);
-            if (entry.isDirectory) {
-              return (
-                `<div class="sg-sd-row">` +
-                  `<button type="button" class="sg-btn sg-sd-dir" data-sd-act="open-dir" data-path="${esc(fullPath)}">📁 ${esc(entry.name)}</button>` +
-                  `<span class="sg-muted">Folder</span>` +
-                `</div>`
-              );
-            }
-            const meta = extractFilenameMeta(fullPath);
-            const mapped = Boolean(
-              findMappingForBook(mapData, {
-                sdPath: fullPath,
-                documentHash: '',
-                normFilename: meta.normFilename,
-                normTitle: meta.normTitle,
-                normAuthor: meta.normAuthor
-              })
-            );
-            const ignored =
-              !mapped &&
-              isBookIgnored(mapData, {
-                sdPath: fullPath,
-                normFilename: meta.normFilename,
-                documentHash: ''
-              });
-            const inList = outboxBooks.has(fullPath) || stagedBooks.has(fullPath);
-            let ctrlHtml = '';
-            if (mapped) {
-              ctrlHtml = `<span class="sg-pill sg-pill-done">Linked</span>`;
-            } else if (ignored) {
-              ctrlHtml = `<div class="sg-row"><span class="sg-pill sg-pill-muted">Ignored</span><button type="button" class="sg-btn sg-btn-sm" data-sd-act="unignore-book" data-path="${esc(fullPath)}">Restore</button></div>`;
-            } else if (inList) {
-              ctrlHtml = `<button type="button" class="sg-btn" data-sd-act="add-book" data-path="${esc(fullPath)}">Open Linker</button>`;
-            } else {
-              ctrlHtml = `<button type="button" class="sg-btn sg-btn-primary" data-sd-act="add-book" data-path="${esc(fullPath)}">Add &amp; Link</button>`;
-            }
-            return (
+        const qNorm = sdFilterQuery.trim().toLowerCase();
+        const itemRows = [];
+        for (const entry of sdBrowserEntries) {
+          const fullPath = joinSdPath(sdBrowserPath, entry.name);
+          if (entry.isDirectory) {
+            if (qNorm && !String(entry.name || '').toLowerCase().includes(qNorm)) continue;
+            itemRows.push(
               `<div class="sg-sd-row">` +
-                `<div><strong>${esc(meta.title)}</strong>${meta.author ? ' <span class="sg-muted">by ' + esc(meta.author) + '</span>' : ''}</div>` +
-                ctrlHtml +
+                `<button type="button" class="sg-btn sg-sd-dir" data-sd-act="open-dir" data-path="${esc(fullPath)}">📁 ${esc(entry.name)}</button>` +
+                `<span class="sg-muted">Folder</span>` +
               `</div>`
             );
-          })
-          .join('');
-        bodyHtml = `<div class="sg-sd-list">${itemsHtml}</div>`;
+            continue;
+          }
+          const meta = extractFilenameMeta(fullPath);
+          const mapped = Boolean(
+            findMappingForBook(mapData, {
+              sdPath: fullPath,
+              documentHash: '',
+              normFilename: meta.normFilename,
+              normTitle: meta.normTitle,
+              normAuthor: meta.normAuthor
+            })
+          );
+          if (sdHideLinked && mapped) continue;
+          if (
+            qNorm &&
+            !String(entry.name || '').toLowerCase().includes(qNorm) &&
+            !String(meta.title || '').toLowerCase().includes(qNorm) &&
+            !String(meta.author || '').toLowerCase().includes(qNorm)
+          ) {
+            continue;
+          }
+          const ignored =
+            !mapped &&
+            isBookIgnored(mapData, {
+              sdPath: fullPath,
+              normFilename: meta.normFilename,
+              documentHash: ''
+            });
+          const inList = outboxBooks.has(fullPath) || stagedBooks.has(fullPath);
+          let ctrlHtml = '';
+          if (mapped) {
+            ctrlHtml = `<span class="sg-pill sg-pill-done">Linked</span>`;
+          } else if (ignored) {
+            ctrlHtml = `<div class="sg-row"><span class="sg-pill sg-pill-muted">Ignored</span><button type="button" class="sg-btn sg-btn-sm" data-sd-act="unignore-book" data-path="${esc(fullPath)}">Restore</button></div>`;
+          } else if (inList) {
+            ctrlHtml = `<button type="button" class="sg-btn" data-sd-act="add-book" data-path="${esc(fullPath)}">Open Linker</button>`;
+          } else {
+            ctrlHtml = `<button type="button" class="sg-btn sg-btn-primary" data-sd-act="add-book" data-path="${esc(fullPath)}">Add &amp; Link</button>`;
+          }
+          itemRows.push(
+            `<div class="sg-sd-row">` +
+              `<div><strong>${esc(meta.title)}</strong>${meta.author ? ' <span class="sg-muted">by ' + esc(meta.author) + '</span>' : ''}</div>` +
+              ctrlHtml +
+            `</div>`
+          );
+        }
+        bodyHtml =
+          itemRows.length > 0
+            ? `<div class="sg-sd-list">${itemRows.join('')}</div>`
+            : `<p class="sg-muted">No items match current filter in this folder.</p>`;
       }
 
       const noteHtml =
@@ -4572,292 +5584,18 @@
     }
 
     container.innerHTML =
-      '<style>' +
-      '.sg-wrap,.sg-sync-prog{--b:var(--border-color,#d1d5db);--a:var(--accent-color,#6e9a82);--ah:var(--accent-hover-color,#5a8c73);--m:var(--label-color,#6b7280);--c:var(--card-bg,#fff);--g:var(--bg,#f3f4f6);--f:var(--font-color,#1f2933);--t:var(--title-color,#111827);--s:var(--accent-soft,rgba(110,154,130,0.12));--shelf-top:#e8dfd1;--shelf-face:#d4c5ae;--shelf-edge:#bba78c;--shelf-shadow:rgba(28,25,23,0.16);--case-wall:#ede4d6;--case-back:#f7f2ea;--case-trim:#c8b69b;font-size:0.93em;color:var(--f)}' +
-      '.sg-wrap{display:flex;flex-direction:column;gap:10px}' +
-      '.sg-wrap.sg-busy{opacity:0.88}' +
-      '.sg-head{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px}' +
-      '.sg-head-title{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-bottom:2px}' +
-      '.sg-head h2{margin:0;color:var(--t);font-size:1.22em}' +
-      '.sg-row{display:flex;flex-wrap:wrap;gap:8px;align-items:center}' +
-      '.sg-btn{padding:6px 12px;border:1px solid var(--b);border-radius:6px;background:var(--g);color:var(--f);font:inherit;font-size:0.88em;font-weight:500;cursor:pointer;transition:background-color .15s,border-color .15s,color .15s}' +
-      '.sg-btn:hover:not(:disabled){background:var(--s);border-color:var(--a)}' +
-      '.sg-btn:focus-visible{outline:2px solid var(--a);outline-offset:2px}' +
-      '.sg-btn:disabled{opacity:0.48;cursor:not-allowed}' +
-      '.sg-btn-primary{background:var(--a);border-color:var(--a);color:#fff}' +
-      '.sg-btn-primary:hover:not(:disabled){background:var(--ah);border-color:var(--ah)}' +
-      '.sg-btn-sm{padding:4px 10px;font-size:0.82em}' +
-      '.sg-btn-ghost{background:transparent;border-color:transparent;color:var(--m)}' +
-      '.sg-btn-ghost:hover:not(:disabled){background:var(--g);border-color:var(--b);color:var(--f)}' +
-      '.sg-btn-danger:hover:not(:disabled),.sg-btn-ghost.sg-btn-danger:hover:not(:disabled){background:rgba(220,38,38,0.12);border-color:var(--danger-color,#dc2626);color:var(--danger-color,#dc2626)}' +
-      '.sg-input{flex:1;min-width:180px;padding:7px 10px;border:1px solid var(--b);border-radius:6px;background:var(--g);color:var(--f);font:inherit;font-size:0.94em}' +
-      '.sg-input:focus{outline:none;border-color:var(--a);box-shadow:0 0 0 2px var(--s)}' +
-      '.sg-select{padding:5px 9px;border:1px solid var(--b);border-radius:6px;background:var(--g);color:var(--f);font:inherit;font-size:0.84em;cursor:pointer;flex-shrink:0}' +
-      '.sg-select:focus{outline:none;border-color:var(--a)}' +
-      '.sg-view-toggle{display:inline-flex;border:1px solid var(--b);border-radius:6px;background:var(--g);padding:2px;gap:2px;flex-shrink:0}' +
-      '.sg-view-btn{padding:3px 9px;border:none;border-radius:4px;background:transparent;color:var(--m);font:inherit;font-size:0.82em;font-weight:500;cursor:pointer;transition:background-color .15s,color .15s}' +
-      '.sg-view-btn:hover:not(:disabled){color:var(--f)}' +
-      '.sg-view-btn.sg-view-active{background:var(--c);color:var(--t);font-weight:600;box-shadow:0 1px 2px rgba(0,0,0,0.08)}' +
-      '.sg-drawers{display:flex;flex-direction:column;gap:6px}' +
-      '.sg-details{border:1px solid var(--b);border-radius:8px;padding:7px 12px;background:var(--c)}' +
-      '.sg-details summary{cursor:pointer;font-weight:600;color:var(--t);font-size:0.94em}' +
-      '.sg-subdetails{border:1px solid var(--b);border-radius:6px;padding:6px 10px;background:var(--g);margin:8px 0}' +
-      '.sg-subdetails summary{cursor:pointer;font-size:0.86em;font-weight:600;color:var(--t)}' +
-      '.sg-help-body{display:flex;flex-direction:column;gap:5px;margin-top:7px;font-size:0.84em;color:var(--m);line-height:1.45}' +
-      '.sg-subblock{border-top:1px dashed var(--b);margin-top:10px;padding-top:10px}' +
-      '.sg-field{display:flex;flex-direction:column;gap:4px;margin:10px 0}' +
-      '.sg-field-head{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:baseline;gap:8px}' +
-      '.sg-field label{font-size:0.86em;color:var(--m)}' +
-      '.sg-toolbar{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px 10px;padding:2px 0 0 0}' +
-      '.sg-tabs{display:flex;flex-wrap:wrap;gap:6px;align-items:center}' +
-      '.sg-tab{padding:5px 10px;border:1px solid var(--b);border-radius:999px;background:transparent;color:var(--m);font:inherit;font-size:0.82em;font-weight:500;cursor:pointer;transition:background-color .15s,border-color .15s,color .15s}' +
-      '.sg-tab:hover:not(:disabled){color:var(--f);border-color:var(--a)}' +
-      '.sg-tab-active,.sg-tab-active:hover:not(:disabled){background:var(--s);border-color:var(--a);color:var(--t);font-weight:600}' +
-      '.sg-toolbar-controls{display:flex;flex-wrap:nowrap;gap:6px;align-items:center;flex:1 1 310px;justify-content:flex-end;min-width:0}' +
-      '.sg-search-input{flex:1 1 130px;min-width:110px;max-width:240px;padding:5px 10px;font-size:0.86em}' +
-      '#sg-books-list{display:flex;flex-direction:column;gap:10px}' +
-      '.sg-section{border:1px solid var(--b);border-radius:8px;background:var(--g);overflow:visible}' +
-      '.sg-section-sum{display:flex;justify-content:space-between;align-items:center;gap:8px;padding:9px 14px;cursor:pointer;font-weight:600;color:var(--t);list-style:none;user-select:none;border-radius:8px}' +
-      '.sg-section[open]>.sg-section-sum{border-radius:8px 8px 0 0}' +
-      '.sg-section-sum::-webkit-details-marker,.sg-history-sum::-webkit-details-marker,.sg-menu-btn::-webkit-details-marker{display:none}' +
-      '.sg-section-title{display:inline-flex;align-items:center;gap:7px}' +
-      '.sg-section-title::before{content:"▸";font-size:0.85em;color:var(--m)}' +
-      '.sg-section[open] .sg-section-title::before,.sg-history[open] .sg-history-label::before{content:"▾"}' +
-      '.sg-section-count{font-size:0.8em;font-weight:600;padding:1px 8px;border-radius:999px;background:var(--c);border:1px solid var(--b);color:var(--m)}' +
-      '.sg-section-body{display:flex;flex-direction:column;gap:8px;padding:8px 10px 10px 10px;border-top:1px solid var(--b);border-radius:0 0 8px 8px}' +
-      '.sg-shelf-grid{display:flex;flex-direction:column;gap:8px}' +
-      '.sg-book{border:1px solid var(--b);border-radius:8px;padding:12px 14px;display:flex;flex-direction:column;gap:7px;background:var(--c);transition:border-color .15s}' +
-      '.sg-book:hover{border-color:var(--a)}' +
-      '.sg-book.sg-menu-open{position:relative;z-index:30}' +
-      '.sg-book-top{display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:0 14px;align-items:start}' +
-      '.sg-shelf-plank{display:none}' +
-      '.sg-book-main{min-width:0;display:flex;flex-direction:column;gap:7px}' +
-      '.sg-cover-stage{width:60px;height:90px;flex-shrink:0;position:relative}' +
-      '.sg-cover-wrap{width:100%;height:100%;border-radius:3px 6px 6px 3px;border:1px solid var(--b);background:var(--g);overflow:hidden;display:flex;align-items:center;justify-content:center;text-decoration:none;color:var(--m);position:relative;box-shadow:0 2px 6px rgba(0,0,0,0.12);transition:transform .24s cubic-bezier(.22,1,.36,1),box-shadow .24s cubic-bezier(.22,1,.36,1),border-color .18s ease}' +
-      '.sg-cover-wrap::after{content:"";position:absolute;inset:0;pointer-events:none;background:linear-gradient(90deg,rgba(255,255,255,0.22) 0%,rgba(255,255,255,0.05) 4px,rgba(0,0,0,0.16) 6px,rgba(255,255,255,0.08) 8px,transparent 14px)}' +
-      '.sg-cover-wrap.sg-cover-empty{background:linear-gradient(145deg,var(--c) 0%,var(--s) 100%)}' +
-      'a.sg-cover-wrap:hover{border-color:var(--a)}' +
-      '.sg-cover-img{width:100%;height:100%;object-fit:cover;display:block}' +
-      '.sg-cover-ph{font-size:0.95em;font-weight:700;letter-spacing:0.05em;color:var(--m);user-select:none}' +
-      '.sg-cover-ph-hidden{display:none}' +
-      '.sg-book-head{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:flex-start;gap:10px}' +
-      '.sg-book-title-wrap{flex:1;min-width:0;display:flex;flex-wrap:wrap;align-items:center;gap:7px;font-weight:600;color:var(--t);line-height:1.35}' +
-      '.sg-book-link{color:var(--t);text-decoration:none;display:inline-flex;align-items:baseline;gap:4px}' +
-      '.sg-book-link:hover,.sg-journal-link:hover{color:var(--a);text-decoration:underline}' +
-      '.sg-journal-link{color:var(--m);text-decoration:none;display:inline-flex;align-items:baseline;gap:3px;font-size:0.82em;font-weight:500}' +
-      '.sg-ext{font-size:0.78em;opacity:0.62}' +
-      '.sg-book-meta{color:var(--m);font-size:0.86em;line-height:1.45}' +
-      '.sg-nowrap{white-space:nowrap}' +
-      '.sg-book-foot{display:flex;align-items:center;gap:12px;margin-top:2px}' +
-      '.sg-book-pct{font-size:0.86em;white-space:nowrap;color:var(--f)}' +
-      '.sg-book-actions{display:flex;flex-wrap:wrap;gap:6px;align-items:center;flex-shrink:0}' +
-      '.sg-menu{position:relative;display:inline-block}' +
-      '.sg-menu-btn{list-style:none;display:inline-flex;align-items:center;justify-content:center;min-width:30px;padding:4px 8px;line-height:1.25;user-select:none}' +
-      '.sg-menu-btn.sg-menu-hint{border-color:var(--a);color:var(--a);background:var(--s)}' +
-      '.sg-wrap.sg-busy .sg-menu-btn{opacity:0.48;pointer-events:none}' +
-      '.sg-menu-pop{position:absolute;right:0;top:calc(100% + 4px);min-width:168px;padding:4px;border-radius:8px;border:1px solid var(--b);background:var(--c);box-shadow:0 10px 28px rgba(0,0,0,0.16),0 2px 6px rgba(0,0,0,0.08);z-index:40;display:flex;flex-direction:column;gap:2px}' +
-      '.sg-menu[open] .sg-menu-pop{animation:sg-pop .16s cubic-bezier(.22,1,.36,1);transform-origin:top right}' +
-      '.sg-menu-item{width:100%;text-align:left;background:transparent;border:1px solid transparent;border-radius:5px;padding:6px 10px;font-size:0.84em;font-weight:500;color:var(--f)}' +
-      '.sg-menu-item:hover:not(:disabled){background:var(--s);border-color:transparent;color:var(--t)}' +
-      '.sg-menu-item.sg-btn-primary{background:var(--s);color:var(--t);font-weight:600}' +
-      '.sg-menu-item.sg-btn-danger{color:var(--danger-color,#dc2626)}' +
-      '.sg-menu-item.sg-btn-danger:hover:not(:disabled){background:rgba(220,38,38,0.12);border-color:transparent;color:var(--danger-color,#dc2626)}' +
-      '.sg-menu-sep{height:1px;background:var(--b);margin:3px 4px}' +
-      '.sg-res-info{display:flex;align-items:center;gap:10px;min-width:0;flex:1}' +
-      '.sg-res-cover{width:36px;height:54px;object-fit:cover;border-radius:4px;border:1px solid var(--b);background:var(--c);flex-shrink:0}' +
-      '.sg-view-shelf .sg-section-body,.sg-view-shelf .sg-shelf-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(156px,1fr));column-gap:0;row-gap:22px;padding:18px 10px 14px 10px;align-items:start;overflow:visible;background:linear-gradient(180deg,rgba(0,0,0,0.035) 0%,transparent 22px),var(--g)}' +
-      '.sg-view-shelf .sg-shelf-grid{border:1px solid var(--b);border-radius:8px}' +
-      '.sg-bookcase,.sg-case-shelf,.sg-case-row{display:contents}' +
-      '.sg-case-plank,.sg-case-decor,.sg-spine,.sg-spine-peek,.sg-spine-close{display:none}' +
-      '.sg-case-more{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;padding:10px 12px;margin-top:4px;border-top:1px dashed var(--b);background:var(--c);border-radius:0 0 6px 6px}' +
-      '.sg-view-shelf .sg-section-body.sg-bookcase,.sg-view-shelf .sg-shelf-grid.sg-bookcase{display:flex;flex-direction:column;align-items:stretch;gap:0;padding:12px;background:var(--case-wall)}' +
-      '.sg-view-shelf .sg-case-shelf{display:flex;flex-direction:column;width:100%;box-sizing:border-box;background:linear-gradient(180deg,var(--case-back) 0%,var(--case-wall) 100%);border:2px solid var(--case-trim);border-bottom:none;box-shadow:inset 0 6px 14px -6px rgba(0,0,0,0.14);position:relative}' +
-      '.sg-view-shelf .sg-case-shelf:first-child{border-radius:6px 6px 0 0}' +
-      '.sg-view-shelf .sg-case-shelf:last-child{border-radius:0 0 6px 6px}' +
-      '.sg-view-shelf .sg-case-shelf:only-child{border-radius:6px}' +
-      '.sg-view-shelf .sg-case-shelf+.sg-case-shelf{border-top:none}' +
-      '.sg-view-shelf .sg-case-row{display:grid;grid-template-columns:repeat(8,minmax(0,1fr));column-gap:10px;row-gap:12px;align-items:end;justify-items:center;padding:16px 14px 0 14px;min-height:134px;box-sizing:border-box;width:100%;position:relative}' +
-      '.sg-view-shelf .sg-case-decor{display:flex;align-items:flex-end;justify-content:center;width:100%;opacity:0.94;pointer-events:none}' +
-      '.sg-view-shelf .sg-case-plank{display:block;width:100%;height:14px;position:relative;z-index:2;background:linear-gradient(180deg,var(--shelf-top) 0px,var(--shelf-top) 4px,var(--shelf-face) 4px,var(--shelf-edge) 14px);border-top:1px solid rgba(255,255,255,0.34);box-shadow:0 6px 12px -4px var(--shelf-shadow)}' +
-      '.sg-view-shelf .sg-book.sg-spine-item:not(.sg-spine-open){position:relative;width:100%;max-width:88px;border:none;border-radius:0;padding:0;margin:0;background:transparent;display:flex;flex-direction:column;align-items:center;gap:0}' +
-      '.sg-view-shelf .sg-book.sg-spine-item:not(.sg-spine-open):hover,.sg-view-shelf .sg-book.sg-spine-item:not(.sg-spine-open):focus-within{z-index:25}' +
-      '.sg-view-shelf .sg-book.sg-spine-item:not(.sg-spine-open)>.sg-book-top,.sg-view-shelf .sg-book.sg-spine-item:not(.sg-spine-open)>.sg-history,.sg-view-shelf .sg-book.sg-spine-item:not(.sg-spine-open)>.sg-linker{display:none}' +
-      '.sg-view-shelf .sg-spine{display:flex;width:100%;aspect-ratio:2 / 3;padding:0;box-sizing:border-box;border:1px solid rgba(0,0,0,0.18);border-radius:2px 6px 6px 2px;background:linear-gradient(145deg,var(--sp-bg),var(--sp-accent));color:var(--sp-fg);font:inherit;cursor:pointer;position:relative;overflow:hidden;box-shadow:0 1px 2px rgba(0,0,0,0.2),2px 5px 12px -2px rgba(0,0,0,0.34);transition:transform .22s cubic-bezier(.22,1,.36,1),box-shadow .22s ease,border-color .18s ease}' +
-      '.sg-view-shelf .sg-spine::after{content:"";position:absolute;inset:0;pointer-events:none;background:linear-gradient(90deg,rgba(255,255,255,0.22) 0%,rgba(255,255,255,0.06) 3px,rgba(0,0,0,0.18) 5px,rgba(255,255,255,0.08) 7px,transparent 12px)}' +
-      '.sg-view-shelf .sg-spine.sg-spine-needs-sync::before{content:"";position:absolute;top:5px;right:5px;width:9px;height:9px;border-radius:50%;background:#fbbf24;border:1.5px solid var(--c);box-shadow:0 1px 4px rgba(0,0,0,0.45);z-index:3;pointer-events:none}' +
-      '.sg-view-shelf .sg-spine:hover,.sg-view-shelf .sg-spine:focus-visible{transform:translateY(-6px);border-color:var(--a);box-shadow:0 14px 24px -5px rgba(0,0,0,0.38),0 4px 8px -2px rgba(0,0,0,0.2);outline:none}' +
-      '.sg-case-cover-img{width:100%;height:100%;object-fit:cover;display:block}' +
-      '.sg-case-cover-fb{display:flex;flex-direction:column;justify-content:center;align-items:center;gap:4px;width:100%;height:100%;padding:10px 7px;box-sizing:border-box;text-align:center;position:relative}' +
-      '.sg-case-cover-fb::before,.sg-case-cover-fb::after{content:"";position:absolute;left:8px;right:8px;height:1.5px;background:var(--sp-foil);opacity:0.55;pointer-events:none}' +
-      '.sg-case-cover-fb::before{top:7px}' +
-      '.sg-case-cover-fb::after{bottom:7px}' +
-      '.sg-case-fb-title{font-size:0.72em;font-weight:700;line-height:1.2;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden;word-break:break-word}' +
-      '.sg-case-fb-author{font-size:0.62em;opacity:0.84;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:100%}' +
-      '.sg-case-cover-fb.sg-cover-ph-hidden{display:none}' +
-      '.sg-view-shelf .sg-spine-peek{display:none;position:absolute;left:50%;bottom:calc(100% + 10px);transform:translateX(-50%);width:190px;padding:7px 10px;border-radius:8px;border:1px solid var(--b);background:var(--c);color:var(--f);box-shadow:0 12px 26px rgba(0,0,0,0.28);z-index:35;pointer-events:none;flex-direction:column;gap:2px}' +
-      '.sg-peek-info{min-width:0;display:flex;flex-direction:column;gap:2px;text-align:left}' +
-      '.sg-peek-title{font-size:0.8em;font-weight:600;color:var(--t);display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}' +
-      '.sg-peek-author,.sg-peek-meta{font-size:0.72em;color:var(--m);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}' +
-      '.sg-view-shelf .sg-book.sg-spine-item.sg-spine-open{grid-column:1 / -1;order:2;width:100%;box-sizing:border-box;margin:6px 0 10px 0;border:1px solid var(--a);border-radius:8px;padding:12px 14px;background:var(--c);box-shadow:0 10px 26px rgba(0,0,0,0.16);z-index:10}' +
-      '.sg-view-shelf .sg-book.sg-spine-item.sg-spine-open>.sg-spine,.sg-view-shelf .sg-book.sg-spine-item.sg-spine-open>.sg-spine-peek{display:none}' +
-      '.sg-view-shelf .sg-book.sg-spine-item.sg-spine-open .sg-spine-close{display:inline-flex;flex-shrink:0;margin-left:auto}' +
-      '.sg-view-shelf .sg-book:not(.sg-linking):not(.sg-history-open):not(.sg-spine-item){border:none;border-radius:0;padding:0;background:transparent;gap:0;position:relative;z-index:1}' +
-      '.sg-view-shelf .sg-book:not(.sg-linking):not(.sg-history-open):not(.sg-spine-item):hover,.sg-view-shelf .sg-book:not(.sg-linking):not(.sg-history-open):not(.sg-spine-item):focus-within{z-index:20}' +
-      '.sg-view-shelf .sg-book:not(.sg-linking):not(.sg-history-open):not(.sg-spine-item).sg-menu-open{z-index:40}' +
-      '.sg-view-shelf .sg-book:not(.sg-linking):not(.sg-history-open):not(.sg-spine-item) .sg-book-top{display:grid;grid-template-columns:1fr;grid-template-rows:auto auto auto;gap:0;align-items:end}' +
-      '.sg-view-shelf .sg-book:not(.sg-linking):not(.sg-history-open):not(.sg-spine-item) .sg-cover-stage{grid-column:1;grid-row:1;width:calc(100% - 24px);max-width:152px;height:auto;aspect-ratio:2 / 3;justify-self:center;z-index:2;transition:transform .28s cubic-bezier(.22,1,.36,1)}' +
-      '.sg-view-shelf .sg-book:not(.sg-linking):not(.sg-history-open):not(.sg-spine-item):hover .sg-cover-stage,.sg-view-shelf .sg-book:not(.sg-linking):not(.sg-history-open):not(.sg-spine-item):focus-within .sg-cover-stage,.sg-view-shelf .sg-book:not(.sg-linking):not(.sg-history-open):not(.sg-spine-item).sg-menu-open .sg-cover-stage{transform:translateY(-7px)}' +
-      '.sg-view-shelf .sg-book.sg-needs-sync:not(.sg-linking):not(.sg-history-open):not(.sg-spine-item) .sg-cover-stage::after{content:"";position:absolute;top:-4px;right:-4px;width:10px;height:10px;border-radius:50%;background:#d97706;border:2px solid var(--c);box-shadow:0 2px 6px rgba(0,0,0,0.35);z-index:5;pointer-events:none}' +
-      '.sg-view-shelf .sg-book:not(.sg-linking):not(.sg-history-open):not(.sg-spine-item) .sg-cover-wrap{border-radius:2px 7px 7px 2px;border-color:rgba(0,0,0,0.14);box-shadow:0 1px 2px rgba(0,0,0,0.16),3px 6px 14px -3px rgba(0,0,0,0.26),0 6px 6px -5px rgba(0,0,0,0.34)}' +
-      '.sg-view-shelf .sg-book:not(.sg-linking):not(.sg-history-open):not(.sg-spine-item):hover .sg-cover-wrap,.sg-view-shelf .sg-book:not(.sg-linking):not(.sg-history-open):not(.sg-spine-item):focus-within .sg-cover-wrap,.sg-view-shelf .sg-book:not(.sg-linking):not(.sg-history-open):not(.sg-spine-item).sg-menu-open .sg-cover-wrap{border-color:var(--a);box-shadow:0 16px 28px -6px rgba(0,0,0,0.34),0 4px 10px -2px rgba(0,0,0,0.18)}' +
-      '.sg-view-shelf .sg-book:not(.sg-linking):not(.sg-history-open):not(.sg-spine-item) .sg-cover-ph{font-size:1.5em;letter-spacing:0.08em}' +
-      '.sg-view-shelf .sg-book:not(.sg-linking):not(.sg-history-open):not(.sg-spine-item) .sg-shelf-plank{display:block;grid-column:1;grid-row:2;width:100%;height:12px;position:relative;z-index:1;background:linear-gradient(180deg,var(--shelf-top) 0px,var(--shelf-top) 3px,var(--shelf-face) 3px,var(--shelf-edge) 12px);border-top:1px solid rgba(255,255,255,0.32);box-shadow:0 5px 10px -3px var(--shelf-shadow),0 2px 4px -1px var(--shelf-shadow)}' +
-      '.sg-view-shelf .sg-book:not(.sg-linking):not(.sg-history-open):not(.sg-spine-item) .sg-book-actions{grid-column:1;grid-row:1;align-self:end;justify-self:center;width:calc(100% - 24px);max-width:152px;z-index:4;box-sizing:border-box;padding:28px 8px 9px 8px;justify-content:center;flex-wrap:nowrap;gap:6px;border-radius:0 0 7px 2px;background:linear-gradient(to top,rgba(15,23,42,0.92) 0%,rgba(15,23,42,0.72) 62%,rgba(15,23,42,0) 100%);opacity:0;transform:translateY(8px);pointer-events:none;transition:opacity .22s cubic-bezier(.22,1,.36,1),transform .28s cubic-bezier(.22,1,.36,1)}' +
-      '.sg-view-shelf .sg-book:not(.sg-linking):not(.sg-history-open):not(.sg-spine-item):hover .sg-book-actions,.sg-view-shelf .sg-book:not(.sg-linking):not(.sg-history-open):not(.sg-spine-item):focus-within .sg-book-actions,.sg-view-shelf .sg-book:not(.sg-linking):not(.sg-history-open):not(.sg-spine-item).sg-menu-open .sg-book-actions,.sg-view-shelf .sg-book:not(.sg-linking):not(.sg-history-open):not(.sg-spine-item).sg-has-hint .sg-book-actions{opacity:1;transform:translateY(-7px);pointer-events:auto}' +
-      '.sg-view-shelf .sg-book:not(.sg-linking):not(.sg-history-open):not(.sg-spine-item) .sg-book-actions>.sg-btn:not(.sg-btn-primary),.sg-view-shelf .sg-book:not(.sg-linking):not(.sg-history-open):not(.sg-spine-item) .sg-book-actions .sg-menu-btn{background:rgba(255,255,255,0.2);border-color:rgba(255,255,255,0.38);color:#fff;backdrop-filter:blur(6px);-webkit-backdrop-filter:blur(6px)}' +
-      '.sg-view-shelf .sg-book:not(.sg-linking):not(.sg-history-open):not(.sg-spine-item) .sg-book-actions>.sg-btn:not(.sg-btn-primary):hover:not(:disabled),.sg-view-shelf .sg-book:not(.sg-linking):not(.sg-history-open):not(.sg-spine-item) .sg-book-actions .sg-menu-btn:hover:not(:disabled){background:rgba(255,255,255,0.32);border-color:#fff}' +
-      '.sg-view-shelf .sg-book:not(.sg-linking):not(.sg-history-open):not(.sg-spine-item) .sg-book-actions .sg-menu-btn.sg-menu-hint{background:var(--a);border-color:#fff;color:#fff}' +
-      '.sg-view-shelf .sg-book:not(.sg-linking):not(.sg-history-open):not(.sg-spine-item) .sg-book-main{grid-column:1;grid-row:3;padding:9px 10px 2px 10px;gap:4px}' +
-      '.sg-view-shelf .sg-book:not(.sg-linking):not(.sg-history-open):not(.sg-spine-item) .sg-book-title-wrap{min-width:0;gap:4px;font-size:0.88em;line-height:1.3}' +
-      '.sg-view-shelf .sg-book:not(.sg-linking):not(.sg-history-open):not(.sg-spine-item) .sg-book-link,.sg-view-shelf .sg-book:not(.sg-linking):not(.sg-history-open):not(.sg-spine-item) .sg-book-name{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;width:100%;min-height:2.6em}' +
-      '.sg-view-shelf .sg-book:not(.sg-linking):not(.sg-history-open):not(.sg-spine-item) .sg-pill{font-size:0.68em;padding:1px 6px}' +
-      '.sg-view-shelf .sg-book:not(.sg-linking):not(.sg-history-open):not(.sg-spine-item) .sg-book-meta{font-size:0.78em;line-height:1.35;display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-height:1.35em}' +
-      '.sg-view-shelf .sg-book:not(.sg-linking):not(.sg-history-open):not(.sg-spine-item) .sg-meta-extra{display:none}' +
-      '.sg-view-shelf .sg-book:not(.sg-linking):not(.sg-history-open):not(.sg-spine-item) .sg-book-foot{gap:6px;margin-top:2px}' +
-      '.sg-view-shelf .sg-book:not(.sg-linking):not(.sg-history-open):not(.sg-spine-item) .sg-progress{min-width:44px;height:5px}' +
-      '.sg-view-shelf .sg-book:not(.sg-linking):not(.sg-history-open):not(.sg-spine-item) .sg-book-pct{font-size:0.76em}' +
-      '.sg-view-shelf .sg-book:not(.sg-linking):not(.sg-history-open):not(.sg-spine-item) .sg-history{margin:4px 10px 0 10px;padding-top:5px}' +
-      '.sg-view-shelf .sg-book:not(.sg-linking):not(.sg-history-open):not(.sg-spine-item) .sg-history-sum{font-size:0.75em;gap:4px;flex-wrap:nowrap}' +
-      '.sg-view-shelf .sg-book:not(.sg-linking):not(.sg-history-open):not(.sg-spine-item) .sg-history-label{display:block;flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}' +
-      '.sg-view-shelf .sg-book:not(.sg-linking):not(.sg-history-open):not(.sg-spine-item) .sg-history-label::before{content:"▸ History · ";font-size:1em}' +
-      '.sg-view-shelf .sg-book:not(.sg-linking):not(.sg-history-open):not(.sg-spine-item) .sg-history-prefix,.sg-view-shelf .sg-book:not(.sg-linking):not(.sg-history-open):not(.sg-spine-item) .sg-history-extra{display:none}' +
-      '.sg-view-shelf .sg-book.sg-flash:not(.sg-linking):not(.sg-history-open):not(.sg-spine-item){animation:none}' +
-      '.sg-view-shelf .sg-book.sg-flash:not(.sg-linking):not(.sg-history-open):not(.sg-spine-item) .sg-cover-wrap{animation:sg-flash 1.4s ease}' +
-      '.sg-view-shelf .sg-book.sg-linking:not(.sg-spine-item),.sg-view-shelf .sg-book.sg-history-open:not(.sg-spine-item){grid-column:1 / -1;margin:4px 10px;border:1px solid var(--a);border-radius:8px;padding:12px 14px;background:var(--c);box-shadow:0 6px 20px rgba(0,0,0,0.08)}' +
-      '.sg-history{border-top:1px dashed var(--b);padding-top:7px;margin-top:2px}' +
-      '.sg-history-sum{display:flex;justify-content:space-between;align-items:center;gap:8px;cursor:pointer;font-size:0.82em;font-weight:500;color:var(--m);list-style:none;user-select:none}' +
-      '.sg-history-sum:hover{color:var(--f)}' +
-      '.sg-history-label{display:inline-flex;align-items:center;gap:5px}' +
-      '.sg-history-label::before{content:"▸";font-size:0.85em}' +
-      '.sg-history-list{display:flex;flex-direction:column;gap:5px;margin-top:7px;padding:8px 10px;border-radius:6px;background:var(--g);border:1px solid var(--b)}' +
-      '.sg-history-row{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;font-size:0.82em}' +
-      '.sg-history-skipped{opacity:0.62}' +
-      '.sg-history-skipped .sg-history-date{text-decoration:line-through}' +
-      '.sg-history-date{color:var(--f);font-weight:500;white-space:nowrap}' +
-      '.sg-history-meta{color:var(--m)}' +
-      '.sg-history-foot{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;margin-top:4px;padding-top:5px;border-top:1px solid var(--b)}' +
-      '.sg-quotes-box{display:flex;flex-direction:column;gap:6px;margin-top:6px;padding-top:6px;border-top:1px dashed var(--b)}' +
-      '.sg-quote-row{display:flex;justify-content:space-between;align-items:flex-start;gap:8px;padding:6px 8px;border:1px solid var(--b);border-radius:6px;background:var(--c);font-size:0.82em}' +
-      '.sg-quote-text{flex:1;line-height:1.4;word-break:break-word}' +
-      '.sg-progress{position:relative;flex:1;height:7px;border-radius:999px;background:var(--b);overflow:hidden;max-width:260px;min-width:80px}' +
-      '.sg-progress-fill,.sg-progress-synced{position:absolute;top:0;left:0;bottom:0;border-radius:999px;background:var(--a);transition:width .45s cubic-bezier(.22,1,.36,1),background-color .25s ease,opacity .25s ease}' +
-      '.sg-progress-fill.sg-progress-ahead{opacity:0.35}' +
-      '.sg-progress-done{background:#16a34a}' +
-      '.sg-book.sg-linking{border-color:var(--a);box-shadow:0 0 0 2px var(--s)}' +
-      '.sg-linker{border-top:1px dashed var(--b);padding-top:10px;display:flex;flex-direction:column;gap:10px}' +
-      '.sg-linker-head{font-size:0.84em;color:var(--m);display:flex;justify-content:space-between;align-items:center}' +
-      '.sg-enter,.sg-book.sg-expanding,.sg-history[open] .sg-history-list{animation:sg-reveal .24s cubic-bezier(.22,1,.36,1)}' +
-      '.sg-flash{animation:sg-flash 1.4s ease}' +
-      '.sg-searching{display:flex;align-items:center;gap:8px;padding:8px 10px;border:1px dashed var(--b);border-radius:6px;background:var(--g)}' +
-      '.sg-spinner{width:14px;height:14px;border:2px solid var(--b);border-top-color:var(--a);border-radius:50%;flex-shrink:0;animation:sg-spin .75s linear infinite}' +
-      '.sg-subsec{display:flex;flex-direction:column;gap:6px}' +
-      '.sg-chip-list{display:flex;flex-wrap:wrap;gap:6px}' +
-      '.sg-results{display:flex;flex-direction:column;gap:6px;max-height:220px;overflow:auto}' +
-      '.sg-res-row,.sg-sd-row{display:flex;justify-content:space-between;align-items:center;gap:8px;padding:8px 10px;border:1px solid var(--b);border-radius:6px;background:var(--g)}' +
-      '.sg-pill{font-size:0.74em;font-weight:600;padding:2px 8px;border-radius:999px;border:1px solid transparent;white-space:nowrap}' +
-      '.sg-pill-btn{cursor:pointer;font-family:inherit;line-height:1.3;transition:filter .15s,border-color .15s}' +
-      '.sg-pill-btn:hover{filter:brightness(0.95);border-color:var(--a)}' +
-      '.sg-pill-done{background:rgba(22,163,74,0.14);border-color:rgba(22,163,74,0.3);color:#15803d}' +
-      '.sg-pill-pending{background:rgba(217,119,6,0.14);border-color:rgba(217,119,6,0.3);color:#b45309}' +
-      '.sg-pill-ready{background:rgba(37,99,235,0.14);border-color:rgba(37,99,235,0.3);color:#1d4ed8}' +
-      '.sg-pill-dates{background:rgba(37,99,235,0.1);border-color:rgba(37,99,235,0.28);color:#1d4ed8}' +
-      '.sg-pill-err{background:rgba(220,38,38,0.14);border-color:rgba(220,38,38,0.35);color:#b91c1c}' +
-      '.sg-pill-unlinked,.sg-pill-muted{background:var(--s);border-color:var(--b);color:var(--m)}' +
-      '.sg-empty-card{display:flex;flex-direction:column;gap:8px;padding:14px 16px;border:1px dashed var(--b);border-radius:8px;background:var(--c);line-height:1.5}' +
-      '.sg-empty-inline{flex-direction:row;flex-wrap:wrap;align-items:center;justify-content:space-between;padding:10px 14px}' +
-      '.sg-banner{padding:6px 10px;border-radius:6px;border:1px solid var(--b);background:var(--g);font-size:0.86em;transition:background-color .2s,border-color .2s}' +
-      '.sg-banner.sg-ok{background:rgba(22,163,74,0.1);border-color:rgba(22,163,74,0.35)}' +
-      '.sg-banner.sg-err{background:rgba(220,38,38,0.1);border-color:rgba(220,38,38,0.35)}' +
-      '.sg-outbox-alert{display:none;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:8px 12px;border-radius:8px;border:1px solid rgba(220,38,38,0.4);background:rgba(220,38,38,0.08);font-size:0.86em}' +
-      '.sg-outbox-alert.show{display:flex}' +
-      '.sg-sd-bar{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;margin:10px 0}' +
-      '.sg-sd-crumbs{display:flex;flex-wrap:wrap;gap:4px;align-items:center}' +
-      '.sg-sd-list{display:flex;flex-direction:column;gap:6px;max-height:260px;overflow:auto}' +
-      '.sg-sd-dir{font-weight:600}' +
-      '.sg-sync-prog{position:fixed;inset:0;width:100%;height:100%;margin:0;padding:16px;box-sizing:border-box;z-index:9999;display:flex;align-items:center;justify-content:center;background:rgba(0,0,0,0.48);backdrop-filter:blur(6px);-webkit-backdrop-filter:blur(6px);opacity:0;visibility:hidden;pointer-events:none;transition:opacity .2s ease,visibility .2s}' +
-      '.sg-sync-prog.show{opacity:1;visibility:visible;pointer-events:auto}' +
-      '.sg-sync-card{width:min(440px,100%);background:var(--c);border:1px solid var(--b);border-radius:12px;padding:18px 20px;box-sizing:border-box;box-shadow:0 18px 48px rgba(0,0,0,0.32),0 2px 8px rgba(0,0,0,0.14);transform:scale(0.96);transition:transform .22s cubic-bezier(.22,1,.36,1),border-color .22s ease}' +
-      '.sg-sync-prog.show .sg-sync-card{transform:scale(1)}' +
-      '.sg-sync-prog.active .sg-sync-card{border-color:var(--a)}' +
-      '.sg-sync-prog.done .sg-sync-card{border-color:rgba(22,163,74,0.5)}' +
-      '.sg-sync-prog.err .sg-sync-card{border-color:rgba(220,38,38,0.55)}' +
-      '.sg-sync-head{display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:7px}' +
-      '.sg-sync-status{display:inline-flex;align-items:center;gap:7px;font-weight:600;font-size:0.88em;color:var(--t);min-width:0}' +
-      '.sg-sync-icon{width:14px;height:14px;display:inline-flex;align-items:center;justify-content:center;flex-shrink:0;font-size:0.82em;font-weight:700;border-radius:50%}' +
-      '.sg-sync-prog.active .sg-sync-icon{border:2px solid var(--b);border-top-color:var(--a);box-sizing:border-box;animation:sg-spin .75s linear infinite}' +
-      '.sg-sync-prog.done .sg-sync-icon{background:rgba(22,163,74,0.16);color:#15803d}' +
-      '.sg-sync-prog.done .sg-sync-icon::before{content:"✓"}' +
-      '.sg-sync-prog.err .sg-sync-icon{background:rgba(220,38,38,0.16);color:#b91c1c}' +
-      '.sg-sync-prog.err .sg-sync-icon::before{content:"!"}' +
-      '.sg-sync-prog.cancelled .sg-sync-card{border-color:rgba(217,119,6,0.5)}' +
-      '.sg-sync-prog.cancelled .sg-sync-icon{background:rgba(217,119,6,0.16);color:#b45309}' +
-      '.sg-sync-prog.cancelled .sg-sync-icon::before{content:"■"}' +
-      '.sg-sync-bar{width:100%;height:8px;background-color:var(--b);border-radius:999px;overflow:hidden;position:relative}' +
-      '.sg-sync-fill{height:100%;background-color:var(--a);border-radius:999px;width:0%;position:relative;overflow:hidden;transition:width .42s cubic-bezier(.22,1,.36,1),background-color .25s ease}' +
-      '.sg-sync-fill.sg-no-anim{transition:none!important}' +
-      '.sg-sync-prog.active .sg-sync-fill::after{content:"";position:absolute;inset:0;background:linear-gradient(90deg,transparent 0%,rgba(255,255,255,0.32) 50%,transparent 100%);animation:sg-shimmer 1.3s ease-in-out infinite}' +
-      '.sg-sync-prog.done .sg-sync-fill{background-color:#16a34a}' +
-      '.sg-sync-prog.err .sg-sync-fill{background-color:var(--danger-color,#dc2626)}' +
-      '.sg-sync-prog.cancelled .sg-sync-fill{background-color:#d97706}' +
-      '.sg-sync-text{margin-top:6px;font-size:.82em;color:var(--m);line-height:1.35;word-break:break-word}' +
-      '.sg-sync-foot{display:none;justify-content:flex-end;margin-top:10px}' +
-      '.sg-sync-prog.active.cancellable .sg-sync-foot{display:flex}' +
-      '.sg-sync-right{display:flex;align-items:center;gap:6px;flex-shrink:0}' +
-      '.sg-sync-pct{font-variant-numeric:tabular-nums;font-weight:600;font-size:0.86em;color:var(--f)}' +
-      '.sg-sync-dismiss{display:none;background:transparent;border:none;color:var(--m);cursor:pointer;font-size:1.15em;line-height:1;padding:0 4px;border-radius:4px}' +
-      '.sg-sync-dismiss:hover{color:var(--f);background:var(--g)}' +
-      '.sg-sync-prog.done .sg-sync-dismiss,.sg-sync-prog.err .sg-sync-dismiss,.sg-sync-prog.cancelled .sg-sync-dismiss{display:inline-block}' +
-      '.sg-import-box{display:none;margin-top:10px;padding:10px 12px;border-radius:6px;border:1px solid var(--b);background:var(--g);flex-direction:column;gap:8px}' +
-      '.sg-import-box.show{display:flex}' +
-      '.sg-textarea{width:100%;min-height:96px;padding:8px 10px;border:1px solid var(--b);border-radius:6px;background:var(--c);color:var(--f);box-sizing:border-box;font-family:monospace;font-size:0.84em;resize:vertical}' +
-      '.sg-check{display:inline-flex;align-items:center;gap:6px;cursor:pointer}' +
-      '.sg-muted{color:var(--m);font-size:0.86em}.sg-ok{color:#15803d;font-weight:600}.sg-warn{color:#b45309;font-size:0.86em;font-weight:600}.sg-err{color:#b91c1c;font-weight:600}' +
-      '@keyframes sg-shimmer{0%{transform:translateX(-100%)}100%{transform:translateX(100%)}}' +
-      '@keyframes sg-reveal{from{opacity:0;transform:translateY(-4px)}to{opacity:1;transform:translateY(0)}}' +
-      '@keyframes sg-pop{from{opacity:0;transform:translateY(-4px) scale(0.96)}to{opacity:1;transform:translateY(0) scale(1)}}' +
-      '@keyframes sg-flash{0%{border-color:var(--a);box-shadow:0 0 0 3px var(--s)}100%{border-color:var(--b);box-shadow:none}}' +
-      '@keyframes sg-spin{to{transform:rotate(360deg)}}' +
-      '@media(hover:hover){.sg-view-shelf .sg-book.sg-spine-item:not(.sg-spine-open):hover .sg-spine-peek,.sg-view-shelf .sg-book.sg-spine-item:not(.sg-spine-open):focus-within .sg-spine-peek{display:flex}}' +
-      '@media(hover:none),(pointer:coarse){.sg-view-shelf .sg-book:not(.sg-linking):not(.sg-history-open):not(.sg-spine-item) .sg-book-actions{opacity:1;transform:none;pointer-events:auto}}' +
-      '@media(max-width:560px){.sg-toolbar-controls{flex-wrap:wrap;flex:1 1 100%}.sg-search-input{flex:1 1 100%;max-width:none}.sg-view-shelf .sg-section-body:not(.sg-bookcase),.sg-view-shelf .sg-shelf-grid:not(.sg-bookcase){grid-template-columns:repeat(2,minmax(0,1fr));padding:14px 6px 12px 6px}.sg-view-shelf .sg-case-row{grid-template-columns:repeat(4,minmax(0,1fr));column-gap:8px;padding:12px 10px 0 10px;min-height:110px}.sg-view-list .sg-book-top,.sg-view-shelf .sg-book.sg-linking .sg-book-top,.sg-view-shelf .sg-book.sg-history-open .sg-book-top,.sg-view-shelf .sg-book.sg-spine-open .sg-book-top{grid-template-columns:auto minmax(0,1fr)}.sg-view-list .sg-book-actions,.sg-view-shelf .sg-book.sg-linking .sg-book-actions,.sg-view-shelf .sg-book.sg-history-open .sg-book-actions,.sg-view-shelf .sg-book.sg-spine-open .sg-book-actions{grid-column:2 / 3;margin-top:6px}}' +
-      '@media(prefers-reduced-motion:reduce){.sg-progress-fill,.sg-progress-synced,.sg-sync-prog,.sg-sync-card,.sg-sync-fill,.sg-banner,.sg-cover-stage,.sg-cover-wrap,.sg-book-actions,.sg-spine{transition:none}.sg-sync-prog.active .sg-sync-fill::after,.sg-sync-prog.active .sg-sync-icon,.sg-enter,.sg-book.sg-expanding,.sg-history[open] .sg-history-list,.sg-flash,.sg-spinner,.sg-menu[open] .sg-menu-pop{animation:none}}' +
-      '@media(prefers-color-scheme:dark){' +
-      '.sg-wrap,.sg-sync-prog{--shelf-top:#443b33;--shelf-face:#302923;--shelf-edge:#211c18;--shelf-shadow:rgba(0,0,0,0.55);--case-wall:#29231d;--case-back:#1f1b17;--case-trim:#4d4237}' +
-      '.sg-pill-done,.sg-ok{color:#4ade80}' +
-      '.sg-pill-pending,.sg-warn{color:#fbbf24}' +
-      '.sg-view-shelf .sg-book.sg-needs-sync:not(.sg-linking):not(.sg-history-open):not(.sg-spine-item) .sg-cover-stage::after{background:#fbbf24}' +
-      '.sg-pill-ready,.sg-pill-dates{color:#93c5fd}' +
-      '.sg-progress-done,.sg-sync-prog.done .sg-sync-fill{background-color:#22c55e}' +
-      '.sg-sync-prog.err .sg-sync-fill{background-color:#f87171}' +
-      '.sg-sync-prog.cancelled .sg-sync-fill{background-color:#fbbf24}' +
-      '.sg-sync-card{box-shadow:0 20px 56px rgba(0,0,0,0.62),0 2px 10px rgba(0,0,0,0.35)}' +
-      '.sg-sync-prog.done .sg-sync-icon{color:#4ade80}' +
-      '.sg-sync-prog.err .sg-sync-icon{color:#f87171}' +
-      '.sg-sync-prog.cancelled .sg-sync-icon{color:#fbbf24}' +
-      '.sg-err,.sg-pill-err,.sg-btn-ghost.sg-btn-danger:hover:not(:disabled),.sg-menu-item.sg-btn-danger,.sg-menu-item.sg-btn-danger:hover:not(:disabled){color:#f87171}' +
-      '.sg-menu-pop{box-shadow:0 12px 32px rgba(0,0,0,0.52),0 2px 8px rgba(0,0,0,0.3)}' +
-      '}' +
-      '</style>' +
+      '<style>' + PLUGIN_CSS + '</style>' +
       '<div class="sg-wrap">' +
         '<div class="sg-head">' +
           '<div>' +
-            '<div class="sg-head-title"><h2>StoryGraph Sync</h2><button type="button" id="sg-session-pill" class="sg-pill sg-pill-btn sg-pill-unlinked" aria-controls="sg-account-details"></button></div>' +
+            '<div class="sg-head-title"><h2>StoryGraph Sync</h2><button type="button" id="sg-session-pill" class="sg-pill sg-pill-btn sg-pill-unlinked" aria-controls="sg-settings-modal"></button></div>' +
             '<div id="sg-header-stats" class="sg-muted">Loading...</div>' +
           '</div>' +
           '<div class="sg-row">' +
             '<button type="button" class="sg-btn sg-btn-primary" id="sg-sync-all" title="Sequentially sync all linked books with unsynced progress or journal sessions" disabled>Sync All</button>' +
             '<button type="button" class="sg-btn" id="sg-sync-dates" title="Push device start &amp; finish dates to StoryGraph for linked books" disabled>Sync Dates</button>' +
             '<button type="button" class="sg-btn" id="sg-refresh">Refresh</button>' +
+            '<button type="button" class="sg-btn sg-icon-btn" id="sg-settings-btn" title="Settings, Tools &amp; SD Library" aria-label="Settings, Tools &amp; SD Library" aria-haspopup="dialog" aria-expanded="false" aria-controls="sg-settings-modal"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg><span id="sg-settings-dot" class="sg-settings-dot" aria-hidden="true"></span></button>' +
           '</div>' +
         '</div>' +
         '<div id="sg-banner" class="sg-banner sg-muted">Ready.</div>' +
@@ -4865,93 +5603,15 @@
           '<span id="sg-outbox-alert-text" class="sg-err"></span>' +
           '<button type="button" class="sg-btn sg-btn-sm sg-btn-primary" id="sg-quick-compact" title="Save all sessions to reading-history.json and shrink events.jsonl now">Compact Now</button>' +
         '</div>' +
-        '<div class="sg-drawers">' +
-          '<details class="sg-details" id="sg-account-details">' +
-            '<summary>Account Settings <span id="sg-cookie-badge" class="sg-muted" style="font-weight:400;margin-left:8px"></span></summary>' +
-            '<details class="sg-subdetails" id="sg-cookie-help">' +
-              '<summary>How to get cookies? (Desktop &amp; Phone)</summary>' +
-              '<div class="sg-help-body">' +
-                '<div><a class="sg-journal-link" href="https://app.thestorygraph.com/" target="_blank" rel="noopener noreferrer">Open StoryGraph<span class="sg-ext" aria-hidden="true">↗</span></a> and make sure you are signed in.</div>' +
-                '<div><strong>Desktop:</strong> Press <strong>F12</strong> → <strong>Network</strong> → reload (<strong>F5</strong>) → click <code>app.thestorygraph.com</code> → copy the <code>cookie</code> header (or Copy as cURL) and paste below.</div>' +
-                '<div><strong>Phone (no PC):</strong> Open StoryGraph in <strong>Firefox</strong> (Android) or <strong>Safari</strong> (iOS) with the <strong>Cookie-Editor</strong> extension → tap <strong>Export → JSON</strong> (or <strong>Header String</strong>) → paste below. <em>(Open this page in the same browser, or Export Settings on desktop and Import Settings on phone.)</em></div>' +
-              '</div>' +
-            '</details>' +
-            '<div class="sg-field">' +
-              '<div class="sg-field-head">' +
-                '<label for="sg-cookie-input">StoryGraph Cookies (saved in browser only — never on SD)</label>' +
-                '<span id="sg-header-meter" class="sg-muted"></span>' +
-              '</div>' +
-              '<div class="sg-row">' +
-                '<input type="password" id="sg-cookie-input" class="sg-input" placeholder="Paste cookie header, Cookie-Editor JSON, or cURL..." />' +
-                '<button type="button" class="sg-btn sg-btn-sm" id="sg-cookie-toggle" title="Show or hide cookie header">Show</button>' +
-              '</div>' +
-              '<div id="sg-cookie-hint" class="sg-muted"></div>' +
-            '</div>' +
-            '<div class="sg-row">' +
-              '<button type="button" class="sg-btn sg-btn-primary" id="sg-verify">Verify Session</button>' +
-              '<button type="button" class="sg-btn sg-btn-ghost sg-btn-danger" id="sg-clear-cfg">Clear Cookies</button>' +
-            '</div>' +
-            '<div class="sg-subblock">' +
-              '<label class="sg-muted sg-check" title="Save session duration (e.g. 20m read on CrossPoint) inside StoryGraph reading journal notes"><input type="checkbox" id="sg-journal-notes" /> Include reading duration in StoryGraph journal notes</label>' +
-              '<div class="sg-field" style="margin:8px 0 4px 0">' +
-                '<label for="sg-device-label">Journal device label (saved to SD; default: CrossPoint)</label>' +
-                '<input type="text" id="sg-device-label" class="sg-input" placeholder="CrossPoint" />' +
-              '</div>' +
-              '<div id="sg-note-preview" class="sg-muted"></div>' +
-            '</div>' +
-            '<details class="sg-subdetails" id="sg-advanced-details" style="margin-top:10px">' +
-              '<summary>Advanced &amp; Backup</summary>' +
-              '<div class="sg-field">' +
-                '<label for="sg-ua-input">User-Agent (auto-filled; edit only if cookies came from another browser)</label>' +
-                '<input type="text" id="sg-ua-input" class="sg-input" />' +
-              '</div>' +
-              '<div class="sg-row">' +
-                '<button type="button" class="sg-btn sg-btn-sm" id="sg-export-cfg" title="Download settings JSON (contains session cookies)">Export Settings</button>' +
-                '<button type="button" class="sg-btn sg-btn-sm" id="sg-import-cfg" title="Import a previously exported settings JSON file">Import Settings</button>' +
-                '<input type="file" id="sg-settings-file" accept=".json,application/json" style="display:none" />' +
-              '</div>' +
-              '<div class="sg-muted" style="margin-top:8px">Tip: Use <code>http://crosspoint.local/files</code> so browser localStorage survives router IP changes (and avoid VPN mismatches if Cloudflare challenges requests).</div>' +
-            '</details>' +
-          '</details>' +
-          '<details class="sg-details" id="sg-tools-details">' +
-            '<summary>Tools &amp; Preferences <span id="sg-tools-badge" class="sg-muted" style="font-weight:400;margin-left:8px"></span></summary>' +
-            '<div class="sg-row" style="margin-top:10px">' +
-              '<button type="button" class="sg-btn" id="sg-pull-all" title="Pull latest StoryGraph shelf status, progress, book covers, and dates for all linked books">Pull Status &amp; Covers</button>' +
-              '<button type="button" class="sg-btn" id="sg-load-clippings" title="Load highlights from /My Clippings.txt on SD card">Load Clippings</button>' +
-              '<button type="button" class="sg-btn" id="sg-clean-journals" title="Scan linked StoryGraph Reading Journals and remove bogus 0% or duplicate 100% entries">Clean Journals</button>' +
-              '<button type="button" class="sg-btn" id="sg-compact" title="Shrink events.jsonl down to 1 latest snapshot per book (keeps outbox under 4 KB)">Compact Outbox</button>' +
-              '<button type="button" class="sg-btn" id="sg-import-history" title="Import per-day sessions from a file or multi-line paste (CrossPoint Sync export, reading-history.json, or events.jsonl)">Import Session History</button>' +
-            '</div>' +
-            '<div class="sg-row" style="gap:14px;margin-top:10px">' +
-              '<label class="sg-muted sg-check" title="Automatically compact events.jsonl after a successful Sync All"><input type="checkbox" id="sg-auto-compact" /> Auto-compact after Sync All</label>' +
-              '<label class="sg-muted sg-check" title="During Sync All, overwrite StoryGraph when device progress is 0% or lower without asking"><input type="checkbox" id="sg-overwrite-lower" /> Overwrite lower/0% without asking</label>' +
-            '</div>' +
-            '<div id="sg-history-import-box" class="sg-import-box">' +
-              '<div class="sg-muted">Choose a <code>.json</code> / <code>.jsonl</code> export file or paste multi-line JSON / JSONL below (supports CrossPoint Sync exports, <code>reading-history.json</code>, or <code>events.jsonl</code>):</div>' +
-              '<div class="sg-row">' +
-                '<input type="file" id="sg-history-file" accept=".json,.jsonl,.ndjson,.txt,application/json,text/plain" />' +
-                '<span id="sg-history-file-status" class="sg-muted"></span>' +
-              '</div>' +
-              '<textarea id="sg-history-textarea" class="sg-textarea" rows="5" placeholder="Paste JSON array/object or multi-line JSONL here..."></textarea>' +
-              '<div class="sg-row">' +
-                '<button type="button" class="sg-btn sg-btn-primary sg-btn-sm" id="sg-history-import-run">Import</button>' +
-                '<button type="button" class="sg-btn sg-btn-sm" id="sg-history-import-cancel">Close</button>' +
-              '</div>' +
-            '</div>' +
-            '<details class="sg-subdetails" id="sg-ignored-details" style="margin-top:10px">' +
-              '<summary>Ignored Books <span id="sg-ignored-count" class="sg-muted" style="font-weight:400;margin-left:6px">(0)</span></summary>' +
-              '<div id="sg-ignored-list" style="margin-top:8px"></div>' +
-            '</details>' +
-          '</details>' +
-          '<details class="sg-details" id="sg-sd-details">' +
-            '<summary>Browse SD Library <span id="sg-sd-badge" class="sg-muted" style="font-weight:400;margin-left:8px"></span></summary>' +
-            '<div id="sg-sd-browser" style="margin-top:10px"></div>' +
-          '</details>' +
-        '</div>' +
+        '<details class="sg-details sg-stats-panel" id="sg-stats-details">' +
+          '<summary><span class="sg-stats-title">Reading Stats</span><span id="sg-stats-badge" class="sg-muted" style="font-weight:400"></span></summary>' +
+          '<div id="sg-stats-body" class="sg-stats-body"></div>' +
+        '</details>' +
         '<div id="sg-books-toolbar" class="sg-toolbar">' +
           '<div id="sg-filter-tabs" class="sg-tabs" role="tablist" aria-label="Filter books">' +
             '<button type="button" class="sg-tab sg-tab-active" data-filter="all" role="tab" aria-selected="true">All</button>' +
             '<button type="button" class="sg-tab" data-filter="reading" role="tab" aria-selected="false">Reading</button>' +
+            '<button type="button" class="sg-tab" data-filter="to-read" role="tab" aria-selected="false">To Be Read</button>' +
             '<button type="button" class="sg-tab" data-filter="needs-sync" role="tab" aria-selected="false">Needs Sync</button>' +
             '<button type="button" class="sg-tab" data-filter="read" role="tab" aria-selected="false">Read</button>' +
             '<button type="button" class="sg-tab" data-filter="dnf" role="tab" aria-selected="false" style="display:none">DNF</button>' +
@@ -4964,6 +5624,9 @@
               '<option value="recent">Sort: Recent</option>' +
               '<option value="progress">Sort: Progress</option>' +
               '<option value="title">Sort: Title</option>' +
+              '<option value="author">Sort: Author</option>' +
+              '<option value="pages-desc">Sort: Pages (Thickest)</option>' +
+              '<option value="pages-asc">Sort: Pages (Thinnest)</option>' +
             '</select>' +
             '<div id="sg-view-toggle" class="sg-view-toggle" role="group" aria-label="Book layout view">' +
               '<button type="button" class="sg-view-btn sg-view-active" data-view="shelf" aria-pressed="true" title="Bookshelf view with larger covers and hover actions">Shelf</button>' +
@@ -4972,6 +5635,116 @@
           '</div>' +
         '</div>' +
         '<div id="sg-books-list" class="sg-view-shelf"></div>' +
+      '</div>' +
+      '<div id="sg-settings-modal" class="sg-modal" role="dialog" aria-modal="true" aria-labelledby="sg-settings-title" aria-hidden="true">' +
+        '<div class="sg-modal-card">' +
+          '<div class="sg-modal-head">' +
+            '<h3 id="sg-settings-title" class="sg-modal-title">Settings &amp; Tools</h3>' +
+            '<button type="button" id="sg-settings-close" class="sg-modal-close" title="Close settings (Esc)" aria-label="Close settings">×</button>' +
+          '</div>' +
+          '<div id="sg-settings-tabs" class="sg-modal-tabs" role="tablist" aria-label="Settings sections">' +
+            '<button type="button" class="sg-modal-tab sg-modal-tab-active" data-settings-tab="account" role="tab" aria-selected="true">Account</button>' +
+            '<button type="button" class="sg-modal-tab" data-settings-tab="tools" role="tab" aria-selected="false">Tools</button>' +
+            '<button type="button" class="sg-modal-tab" data-settings-tab="sd" role="tab" aria-selected="false">SD Library</button>' +
+          '</div>' +
+          '<div class="sg-modal-body">' +
+            '<details class="sg-details sg-modal-pane sg-pane-active" id="sg-account-details">' +
+              '<summary>Account Settings <span id="sg-cookie-badge" class="sg-muted" style="font-weight:400;margin-left:8px"></span></summary>' +
+              '<details class="sg-subdetails" id="sg-cookie-help">' +
+                '<summary>How to get cookies? (Desktop &amp; Phone)</summary>' +
+                '<div class="sg-help-body">' +
+                  '<div><a class="sg-journal-link" href="https://app.thestorygraph.com/" target="_blank" rel="noopener noreferrer">Open StoryGraph<span class="sg-ext" aria-hidden="true">↗</span></a> and make sure you are signed in.</div>' +
+                  '<div><strong>Desktop:</strong> Press <strong>F12</strong> → <strong>Network</strong> → reload (<strong>F5</strong>) → click <code>app.thestorygraph.com</code> → copy the <code>cookie</code> header (or Copy as cURL) and paste below.</div>' +
+                  '<div><strong>Phone (no PC):</strong> Open StoryGraph in <strong>Firefox</strong> (Android) or <strong>Safari</strong> (iOS) with the <strong>Cookie-Editor</strong> extension → tap <strong>Export → JSON</strong> (or <strong>Header String</strong>) → paste below. <em>(Open this page in the same browser, or Export Settings on desktop and Import Settings on phone.)</em></div>' +
+                '</div>' +
+              '</details>' +
+              '<div class="sg-field">' +
+                '<div class="sg-field-head">' +
+                  '<label for="sg-cookie-input">StoryGraph Cookies (saved in browser only — never on SD)</label>' +
+                  '<span id="sg-header-meter" class="sg-muted"></span>' +
+                '</div>' +
+                '<div class="sg-row">' +
+                  '<input type="password" id="sg-cookie-input" class="sg-input" placeholder="Paste cookie header, Cookie-Editor JSON, or cURL..." />' +
+                  '<button type="button" class="sg-btn sg-btn-sm" id="sg-cookie-toggle" title="Show or hide cookie header">Show</button>' +
+                '</div>' +
+                '<div id="sg-cookie-hint" class="sg-muted"></div>' +
+              '</div>' +
+              '<div class="sg-row">' +
+                '<button type="button" class="sg-btn sg-btn-primary" id="sg-verify">Verify Session</button>' +
+                '<button type="button" class="sg-btn sg-btn-ghost sg-btn-danger" id="sg-clear-cfg">Clear Cookies</button>' +
+              '</div>' +
+              '<div class="sg-subblock">' +
+                '<label class="sg-muted sg-check" title="Save session duration (e.g. 20m read on CrossPoint) inside StoryGraph reading journal notes"><input type="checkbox" id="sg-journal-notes" /> Include reading duration in StoryGraph journal notes</label>' +
+                '<div class="sg-field" style="margin:8px 0 4px 0">' +
+                  '<label for="sg-device-label">Journal device label (saved to SD; default: CrossPoint)</label>' +
+                  '<input type="text" id="sg-device-label" class="sg-input" placeholder="CrossPoint" />' +
+                '</div>' +
+                '<div id="sg-note-preview" class="sg-muted"></div>' +
+              '</div>' +
+              '<details class="sg-subdetails" id="sg-advanced-details" style="margin-top:10px">' +
+                '<summary>Advanced &amp; Backup</summary>' +
+                '<div class="sg-field">' +
+                  '<label for="sg-ua-input">User-Agent (auto-filled; edit only if cookies came from another browser)</label>' +
+                  '<input type="text" id="sg-ua-input" class="sg-input" />' +
+                '</div>' +
+                '<div class="sg-row">' +
+                  '<button type="button" class="sg-btn sg-btn-sm" id="sg-export-cfg" title="Download settings JSON (contains session cookies)">Export Settings</button>' +
+                  '<button type="button" class="sg-btn sg-btn-sm" id="sg-import-cfg" title="Import a previously exported settings JSON file">Import Settings</button>' +
+                  '<input type="file" id="sg-settings-file" accept=".json,application/json" style="display:none" />' +
+                '</div>' +
+                '<div class="sg-muted" style="margin-top:8px">Tip: Use <code>http://crosspoint.local/files</code> so browser localStorage survives router IP changes (and avoid VPN mismatches if Cloudflare challenges requests).</div>' +
+              '</details>' +
+            '</details>' +
+            '<details class="sg-details sg-modal-pane" id="sg-tools-details">' +
+              '<summary>Tools &amp; Preferences <span id="sg-tools-badge" class="sg-muted" style="font-weight:400;margin-left:8px"></span></summary>' +
+              '<div class="sg-row" style="margin-top:10px">' +
+                '<button type="button" class="sg-btn" id="sg-pull-all" title="Pull latest StoryGraph shelf status, progress, book covers, and dates for all linked books">Pull Status &amp; Covers</button>' +
+                '<button type="button" class="sg-btn" id="sg-fill-missing" title="Fast-fetch covers and page counts only for linked books missing them">Fill Missing (0)</button>' +
+                '<button type="button" class="sg-btn" id="sg-fetch-toread" title="Load your StoryGraph To-Read shelf for quick pre-linking">Fetch To-Read</button>' +
+                '<button type="button" class="sg-btn" id="sg-load-clippings" title="Load highlights from /My Clippings.txt on SD card">Load Clippings</button>' +
+                '<button type="button" class="sg-btn" id="sg-clean-journals" title="Scan linked StoryGraph Reading Journals and remove bogus 0% or duplicate 100% entries">Clean Journals</button>' +
+                '<button type="button" class="sg-btn" id="sg-compact" title="Shrink events.jsonl down to 1 latest snapshot per book (keeps outbox under 4 KB)">Compact Outbox</button>' +
+                '<button type="button" class="sg-btn" id="sg-import-history" title="Import per-day sessions from a file or multi-line paste (CrossPoint Sync export, reading-history.json, or events.jsonl)">Import Session History</button>' +
+              '</div>' +
+              '<div class="sg-row" style="gap:14px;margin-top:10px">' +
+                '<label class="sg-muted sg-check" title="Automatically shrink events.jsonl to 1 B once sessions are safely saved to reading-history.json"><input type="checkbox" id="sg-auto-compact" /> Auto-compact outbox (drain on load &amp; sync)</label>' +
+                '<label class="sg-muted sg-check" title="During Sync All, overwrite StoryGraph when device progress is 0% or lower without asking"><input type="checkbox" id="sg-overwrite-lower" /> Overwrite lower/0% without asking</label>' +
+              '</div>' +
+              '<div id="sg-history-import-box" class="sg-import-box">' +
+                '<div class="sg-muted">Choose a <code>.json</code> / <code>.jsonl</code> export file or paste multi-line JSON / JSONL below (supports CrossPoint Sync exports, <code>reading-history.json</code>, or <code>events.jsonl</code>):</div>' +
+                '<div class="sg-row">' +
+                  '<input type="file" id="sg-history-file" accept=".json,.jsonl,.ndjson,.txt,application/json,text/plain" />' +
+                  '<span id="sg-history-file-status" class="sg-muted"></span>' +
+                '</div>' +
+                '<textarea id="sg-history-textarea" class="sg-textarea" rows="5" placeholder="Paste JSON array/object or multi-line JSONL here..."></textarea>' +
+                '<div class="sg-row">' +
+                  '<button type="button" class="sg-btn sg-btn-primary sg-btn-sm" id="sg-history-import-run">Import</button>' +
+                  '<button type="button" class="sg-btn sg-btn-sm" id="sg-history-import-cancel">Close</button>' +
+                '</div>' +
+              '</div>' +
+              '<div class="sg-subblock">' +
+                '<div id="sg-storage-health" class="sg-muted" style="margin-bottom:8px"></div>' +
+                '<div class="sg-row">' +
+                  '<button type="button" class="sg-btn sg-btn-sm" id="sg-backup-sd" title="Download cookie-free backup of storygraph-map.json and reading-history.json">Backup SD (.json)</button>' +
+                  '<button type="button" class="sg-btn sg-btn-sm" id="sg-restore-sd" title="Restore mappings and history from a backup JSON file">Restore SD (.json)</button>' +
+                  '<button type="button" class="sg-btn sg-btn-sm" id="sg-export-csv" title="Export your full reading log as a CSV spreadsheet">Export Log (.csv)</button>' +
+                  '<button type="button" class="sg-btn sg-btn-sm" id="sg-archive-years" title="Move synced prior-year sessions into per-year reading-history-YYYY.json files" disabled>Archive Old Years (0)</button>' +
+                  '<button type="button" class="sg-btn sg-btn-sm sg-btn-ghost" id="sg-prune-skipped" title="Remove skipped accidental sessions from reading-history.json" disabled>Prune Skipped (0)</button>' +
+                  '<input type="file" id="sg-backup-file" accept=".json,application/json" style="display:none" />' +
+                '</div>' +
+              '</div>' +
+              '<details class="sg-subdetails" id="sg-ignored-details" style="margin-top:10px">' +
+                '<summary>Ignored Books <span id="sg-ignored-count" class="sg-muted" style="font-weight:400;margin-left:6px">(0)</span></summary>' +
+                '<div id="sg-ignored-list" style="margin-top:8px"></div>' +
+              '</details>' +
+            '</details>' +
+            '<details class="sg-details sg-modal-pane" id="sg-sd-details">' +
+              '<summary>Browse SD Library <span id="sg-sd-badge" class="sg-muted" style="font-weight:400;margin-left:8px"></span></summary>' +
+              '<div class="sg-row" style="margin-top:8px"><input type="search" id="sg-sd-filter" class="sg-input sg-search-input" placeholder="Filter this folder..." aria-label="Filter SD folder entries" /><label class="sg-muted sg-check"><input type="checkbox" id="sg-sd-hide-linked" /> Hide linked</label></div>' +
+              '<div id="sg-sd-browser" style="margin-top:8px"></div>' +
+            '</details>' +
+          '</div>' +
+        '</div>' +
       '</div>' +
       '<div id="sg-sync-progress" class="sg-sync-prog" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-hidden="true">' +
         '<div class="sg-sync-card">' +
@@ -4987,6 +5760,7 @@
           '</div>' +
           '<div class="sg-sync-bar"><div id="sg-sync-fill" class="sg-sync-fill"></div></div>' +
           '<div id="sg-sync-text" class="sg-sync-text"></div>' +
+          '<div id="sg-sync-rate-row" class="sg-sync-rate-row"><a id="sg-sync-rate-link" class="sg-journal-link" href="#" target="_blank" rel="noopener noreferrer" title="Rate or review this book on The StoryGraph">Rate / Review<span class="sg-ext" aria-hidden="true">↗</span></a></div>' +
           '<div class="sg-sync-foot"><button type="button" id="sg-sync-cancel" class="sg-btn sg-btn-sm sg-btn-danger" title="Stop batch cleanly after the current book finishes">Cancel</button></div>' +
         '</div>' +
       '</div>';
@@ -4995,12 +5769,34 @@
     if (sessionPillBtn) {
       sessionPillBtn.addEventListener('click', () => {
         const acc = $('#sg-account-details');
-        if (!acc) return;
-        acc.open = !acc.open;
-        if (acc.open) {
-          const inp = $('#sg-cookie-input');
-          if (inp && typeof inp.focus === 'function') inp.focus();
-        }
+        const isAccOpen = settingsModalOpen && activeSettingsTab === 'account' && (!acc || acc.open);
+        if (isAccOpen) closeSettingsModal();
+        else openSettingsModal('account', { focusCookie: true });
+      });
+    }
+    const settingsBtn = $('#sg-settings-btn');
+    if (settingsBtn) {
+      settingsBtn.addEventListener('click', () => {
+        if (settingsModalOpen) closeSettingsModal();
+        else openSettingsModal();
+      });
+    }
+    const settingsCloseBtn = $('#sg-settings-close');
+    if (settingsCloseBtn) {
+      settingsCloseBtn.addEventListener('click', () => closeSettingsModal({ restoreFocus: true }));
+    }
+    const settingsModalEl = $('#sg-settings-modal');
+    if (settingsModalEl) {
+      settingsModalEl.addEventListener('click', (e) => {
+        if (e && e.target === settingsModalEl) closeSettingsModal({ restoreFocus: true });
+      });
+    }
+    const settingsTabsEl = $('#sg-settings-tabs');
+    if (settingsTabsEl) {
+      settingsTabsEl.addEventListener('click', (e) => {
+        const btn = e && e.target ? e.target.closest('button') : null;
+        const tab = btn ? btn.getAttribute('data-settings-tab') : '';
+        if (tab) openSettingsModal(tab);
       });
     }
     $('#sg-cookie-input').addEventListener('input', (e) => {
@@ -5096,6 +5892,124 @@
     $('#sg-sync-all').addEventListener('click', syncAllPending);
     $('#sg-sync-dates').addEventListener('click', syncAllDates);
     $('#sg-pull-all').addEventListener('click', pullAllStatuses);
+    const fillMissingBtnEl = $('#sg-fill-missing');
+    if (fillMissingBtnEl) fillMissingBtnEl.addEventListener('click', fillMissingMeta);
+    const fetchToReadBtnEl = $('#sg-fetch-toread');
+    if (fetchToReadBtnEl) fetchToReadBtnEl.addEventListener('click', fetchToReadShelf);
+    const statsBodyEl = $('#sg-stats-body');
+    if (statsBodyEl) {
+      statsBodyEl.addEventListener('click', async (e) => {
+        const syncGoalsBtn = e && e.target ? e.target.closest('button[data-stats-sync-goals]') : null;
+        if (syncGoalsBtn) {
+          await syncStoryGraphGoals();
+          return;
+        }
+        const goalBtn = e && e.target ? e.target.closest('button[data-stats-goal]') : null;
+        if (goalBtn) {
+          const yr = goalBtn.getAttribute('data-stats-goal');
+          if (!yr) return;
+          const curGoal = Number(yearlyGoals && yearlyGoals[yr]) || 0;
+          const raw = await promptAction(
+            `Book goal for ${yr} (enter 0 or leave blank to clear):`,
+            curGoal > 0 ? String(curGoal) : ''
+          );
+          if (raw === null || raw === undefined) return;
+          const trimmed = String(raw).trim();
+          const parsed = trimmed === '' ? 0 : Number(trimmed);
+          if (!Number.isFinite(parsed) || !Number.isInteger(parsed) || parsed < 0 || parsed > 1000) {
+            setBanner('Enter a whole number of books between 0 and 1,000.', 'err');
+            return;
+          }
+          if (parsed === 0) delete yearlyGoals[yr];
+          else yearlyGoals[yr] = parsed;
+          renderReadingStats(cachedBookRows || (cachedBookRows = buildBookRows()));
+          await persistPrefsToSd();
+          setBanner(parsed > 0 ? `Set ${yr} reading goal to ${parsed} book(s).` : `Cleared ${yr} reading goal.`, 'ok');
+          return;
+        }
+        const btn = e && e.target ? e.target.closest('button[data-stats-year]') : null;
+        if (!btn) return;
+        const yr = btn.getAttribute('data-stats-year');
+        if (yr && yr !== statsSelectedYear) {
+          statsSelectedYear = yr;
+          const archYears = getArchivedYearsList();
+          const needLoad = yr === 'all' ? archYears : archYears.includes(yr) ? [yr] : [];
+          if (needLoad.length > 0 && needLoad.some((y) => !loadedHistoryArchives[y])) {
+            await ensureHistoryArchivesLoaded(needLoad);
+          }
+          renderReadingStats(cachedBookRows || (cachedBookRows = buildBookRows()));
+        }
+      });
+    }
+    const backupSdBtn = $('#sg-backup-sd');
+    if (backupSdBtn) {
+      backupSdBtn.addEventListener('click', async () => {
+        try {
+          await exportLibraryBackup();
+        } catch (err) {
+          setBanner(errMsg(err), 'err');
+        }
+      });
+    }
+    const restoreSdBtn = $('#sg-restore-sd');
+    const backupFileEl = $('#sg-backup-file');
+    if (restoreSdBtn) {
+      restoreSdBtn.addEventListener('click', async () => {
+        if (backupFileEl && typeof backupFileEl.click === 'function') {
+          backupFileEl.value = '';
+          backupFileEl.click();
+          return;
+        }
+        const pasted = await promptAction('Paste exported StoryGraph Sync backup JSON:', '');
+        if (pasted) {
+          await runExclusive('Restoring SD backup...', async () => {
+            await restoreLibraryBackupText(pasted);
+          });
+        }
+      });
+    }
+    if (backupFileEl) backupFileEl.addEventListener('change', handleBackupFileSelect);
+    const exportCsvBtn = $('#sg-export-csv');
+    if (exportCsvBtn) {
+      exportCsvBtn.addEventListener('click', async () => {
+        try {
+          await exportReadingLogCsv();
+        } catch (err) {
+          setBanner(errMsg(err), 'err');
+        }
+      });
+    }
+    const archiveYearsBtnEl = $('#sg-archive-years');
+    if (archiveYearsBtnEl) {
+      archiveYearsBtnEl.addEventListener('click', async () => {
+        await runExclusive('Archiving prior reading years...', async () => {
+          const res = await archiveOldHistoryYears({ silent: false });
+          if (res.archivedCount > 0) {
+            renderAll();
+            setBanner(
+              `Archived ${res.archivedCount} session(s) into ${res.archivedYears.length} yearly file(s).`,
+              'ok'
+            );
+          }
+        });
+      });
+    }
+    const pruneSkippedBtnEl = $('#sg-prune-skipped');
+    if (pruneSkippedBtnEl) pruneSkippedBtnEl.addEventListener('click', pruneSkippedHistoryAction);
+    const sdFilterEl = $('#sg-sd-filter');
+    if (sdFilterEl) {
+      sdFilterEl.addEventListener('input', (e) => {
+        sdFilterQuery = e && e.target ? String(e.target.value || '') : '';
+        renderSdBrowser();
+      });
+    }
+    const sdHideLinkedEl = $('#sg-sd-hide-linked');
+    if (sdHideLinkedEl) {
+      sdHideLinkedEl.addEventListener('change', (e) => {
+        sdHideLinked = Boolean(e && e.target && e.target.checked);
+        renderSdBrowser();
+      });
+    }
     const loadClippingsBtn = $('#sg-load-clippings');
     if (loadClippingsBtn) {
       loadClippingsBtn.addEventListener('click', async () => {
@@ -5119,16 +6033,19 @@
       const next = btn.getAttribute('data-filter');
       if (next && next !== activeFilter) {
         activeFilter = next;
-        renderBooks();
+        renderBooks({ reuseRows: true });
       }
     });
     $('#sg-book-search').addEventListener('input', (e) => {
       bookSearchQuery = e && e.target ? String(e.target.value || '') : '';
-      renderBooks();
+      renderBooks({ reuseRows: true });
     });
     $('#sg-book-sort').addEventListener('change', (e) => {
-      bookSort = (e && e.target && e.target.value) || 'smart';
-      renderBooks();
+      const next = (e && e.target && e.target.value) || 'smart';
+      bookSort = VALID_SORTS.includes(next) ? next : 'smart';
+      lsSet(LS_SORT_KEY, bookSort);
+      renderBooks({ reuseRows: true });
+      persistPrefsToSd();
     });
     const viewToggleEl = $('#sg-view-toggle');
     if (viewToggleEl) {
@@ -5140,7 +6057,7 @@
           bookViewMode = next;
           lsSet(LS_VIEW_MODE_KEY, bookViewMode);
           syncViewToggle();
-          renderBooks();
+          renderBooks({ reuseRows: true });
           persistPrefsToSd();
         }
       });
@@ -5150,7 +6067,8 @@
         hideSyncProgress();
         await loadLocalState();
         renderAll();
-        setBanner('Refreshed local outbox and mappings.', 'ok');
+        if (localLoadWarnings.length > 0) setBanner(localLoadWarnings.join(' '), 'err');
+        else setBanner('Refreshed local outbox and mappings.', 'ok');
       } catch (err) {
         setBanner(errMsg(err), 'err');
       }
@@ -5264,6 +6182,7 @@
         sectionOpenState.unlinked = true;
         linkerEnterKey = sdPath;
         flashKey = sdPath;
+        closeSettingsModal();
         renderSdBrowser();
         renderBooks();
         focusLinkerUi(sdPath);
@@ -5280,6 +6199,43 @@
           await syncBook(row);
         } else if (act === 'pull-status') {
           await pullBookStatus(row);
+        } else if (act === 'set-pages') {
+          const curPages = resolveBookPageCount(row);
+          const rawInput = await promptAction(
+            `Page count for "${row.title}" (enter 0 or leave blank to reset to auto):`,
+            curPages > 0 ? String(curPages) : ''
+          );
+          if (rawInput === null || rawInput === undefined) return;
+          const trimmed = String(rawInput).trim();
+          const parsedPages = trimmed === '' ? 0 : Number(trimmed);
+          if (!Number.isFinite(parsedPages) || parsedPages < 0 || parsedPages > 20000 || !Number.isInteger(parsedPages)) {
+            setBanner('Enter a whole number of pages between 0 and 20,000.', 'err');
+            return;
+          }
+          if (row.mapping) {
+            if (parsedPages === 0) {
+              row.mapping.pageCount = 0;
+              delete row.mapping.manualPageCount;
+            } else {
+              row.mapping.pageCount = parsedPages;
+              row.mapping.manualPageCount = true;
+            }
+          } else {
+            if (!mapData.customPages || typeof mapData.customPages !== 'object') {
+              mapData.customPages = {};
+            }
+            if (parsedPages === 0) delete mapData.customPages[row.sdPath];
+            else mapData.customPages[row.sdPath] = parsedPages;
+          }
+          await saveMapData();
+          flashKey = row.key;
+          renderBooks({ anchorKey: row.key });
+          setBanner(
+            parsedPages > 0
+              ? `Set "${row.title}" to ${parsedPages} pages.`
+              : `Cleared manual page count for "${row.title}".`,
+            'ok'
+          );
         } else if (act === 'sync-journal') {
           await syncBookJournalAction(row);
         } else if (act === 'clean-journal') {
@@ -5294,6 +6250,8 @@
           await setBookShelfStatus(row, 'paused');
         } else if (act === 'mark-dnf') {
           await setBookShelfStatus(row, 'did-not-finish');
+        } else if (act === 'mark-to-read') {
+          await setBookShelfStatus(row, 'to-read');
         } else if (act === 'start-reread') {
           await setBookShelfStatus(row, 'rereading');
         } else if (act === 'resume-reading') {
@@ -5347,14 +6305,19 @@
           ignoreBookInMap(mapData, row);
           if (activeLinkKey === key) activeLinkKey = null;
           await saveMapData();
+          if (autoCompact && outboxBytes > 1) {
+            try {
+              await drainOutboxIfSafe();
+            } catch (_) {}
+          }
           renderBooks();
           renderSdBrowser();
           renderIgnoredBooks();
           setBanner(`Ignored "${row.title}". Restore anytime under Tools & Preferences.`, 'muted');
-        } else if (act === 'pick-cr') {
+        } else if (act === 'pick-cr' || act === 'quick-link') {
           const bid = btn && btn.getAttribute('data-bookid');
-          const cr = currentReads.find((c) => c.bookId === bid);
-          if (cr) await linkBook(row, Object.assign({ status: 'currently-reading' }, cr));
+          const cr = getQuickLinkCandidates().find((c) => c.bookId === bid);
+          if (cr) await linkBook(row, cr);
         } else if (act === 'search') {
           const qInput = Array.from(container.querySelectorAll('input[data-role="search-q"]')).find(
             (el) => el.getAttribute('data-key') === key
@@ -5463,13 +6426,18 @@
     });
 
     booksListEl.addEventListener('click', async (e) => {
+      const quickAllBtn = e && e.target ? e.target.closest('button[data-quick-all]') : null;
+      if (quickAllBtn) {
+        await quickLinkAllMatched();
+        return;
+      }
       const spineBtn = e && e.target ? e.target.closest('button[data-spine-key]') : null;
       if (spineBtn) {
         const sk = spineBtn.getAttribute('data-spine-key');
         if (sk) {
           const closing = selectedSpineKey === sk;
           selectedSpineKey = closing ? null : sk;
-          renderBooks(closing ? { anchorKey: sk } : { scrollToKey: sk, scrollBlock: 'center' });
+          renderBooks(closing ? { reuseRows: true, anchorKey: sk } : { reuseRows: true, scrollToKey: sk, scrollBlock: 'center' });
           if (!closing) {
             const cardEl = findBookCardEl(booksListEl, sk);
             if (cardEl && cardEl.classList) cardEl.classList.add('sg-expanding');
@@ -5483,7 +6451,17 @@
         selectedSpineKey = null;
         if (sk && activeLinkKey === sk) activeLinkKey = null;
         if (sk && historyOpenByKey[sk]) delete historyOpenByKey[sk];
-        renderBooks(sk ? { anchorKey: sk } : {});
+        renderBooks(sk ? { reuseRows: true, anchorKey: sk } : { reuseRows: true });
+        return;
+      }
+      const yearBtn = e && e.target ? e.target.closest('button[data-read-year]') : null;
+      if (yearBtn) {
+        const yr = yearBtn.getAttribute('data-read-year');
+        if (yr && yr !== readBookcaseYear) {
+          readBookcaseYear = yr;
+          readBookcaseLimit = READ_BOOKCASE_PAGE_SIZE;
+          renderBooks({ reuseRows: true });
+        }
         return;
       }
       const moreBtn = e && e.target ? e.target.closest('button[data-read-more]') : null;
@@ -5491,21 +6469,18 @@
         const mode = moreBtn.getAttribute('data-read-more');
         if (mode === 'all') readBookcaseLimit = Infinity;
         else readBookcaseLimit += READ_BOOKCASE_PAGE_SIZE;
-        renderBooks();
+        renderBooks({ reuseRows: true });
         return;
       }
       const emptyBtn = e && e.target ? e.target.closest('button[data-empty-act]') : null;
       if (emptyBtn) {
         const emptyAct = emptyBtn.getAttribute('data-empty-act');
         if (emptyAct === 'open-account') {
-          const acc = $('#sg-account-details');
-          if (acc) acc.open = true;
-          const inp = $('#sg-cookie-input');
-          if (inp && typeof inp.focus === 'function') inp.focus();
+          openSettingsModal('account', { focusCookie: true });
         } else if (emptyAct === 'open-sd') {
-          const sdDet = $('#sg-sd-details');
-          if (sdDet) sdDet.open = true;
-          if (!sdBrowserLoaded && !sdBrowserLoading) await loadSdFolder(sdBrowserPath);
+          openSettingsModal('sd');
+        } else if (emptyAct === 'fetch-toread') {
+          await fetchToReadShelf();
         } else if (emptyAct === 'reset-filter') {
           bookSearchQuery = '';
           const inp = $('#sg-book-search');
@@ -5520,8 +6495,7 @@
       const parentMenu = typeof btn.closest === 'function' ? btn.closest('details.sg-menu') : null;
       if (parentMenu) {
         parentMenu.open = false;
-        const card = typeof parentMenu.closest === 'function' ? parentMenu.closest('.sg-book') : null;
-        if (card && card.classList) card.classList.remove('sg-menu-open');
+        setMenuOpenClasses(parentMenu, false);
       }
       await handleBookAction(btn.getAttribute('data-act'), btn.getAttribute('data-key'), btn);
     });
@@ -5545,22 +6519,76 @@
       },
       true
     );
+    if (typeof container.__sgCleanup === 'function') {
+      try {
+        container.__sgCleanup();
+      } catch (_) {}
+    }
     if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
-      document.addEventListener('click', (e) => {
+      const onDocClick = (e) => {
+        if (container.isConnected === false) return;
         if (!e || !e.target || typeof e.target.closest !== 'function' || !e.target.closest('details.sg-menu')) {
           closeOpenMenus(null);
         }
-      });
-      document.addEventListener('keydown', (e) => {
-        if (e && e.key === 'Escape') closeOpenMenus(null);
-      });
+      };
+      const onDocKeydown = (e) => {
+        if (container.isConnected === false) return;
+        if (!e || e.ctrlKey || e.metaKey || e.altKey) return;
+        const t = e.target;
+        const tag = t && t.tagName ? String(t.tagName).toUpperCase() : '';
+        const isTyping = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || Boolean(t && t.isContentEditable);
+        if (e.key === '/' && !isTyping) {
+          const searchEl = $('#sg-book-search');
+          if (searchEl && typeof searchEl.focus === 'function') {
+            if (typeof e.preventDefault === 'function') e.preventDefault();
+            searchEl.focus();
+          }
+          return;
+        }
+        if (e.key === 'Escape') {
+          if (t && t.id === 'sg-book-search' && bookSearchQuery) {
+            bookSearchQuery = '';
+            t.value = '';
+            renderBooks({ reuseRows: true });
+            return;
+          }
+          const hasOpenMenu = Array.from(container.querySelectorAll('details.sg-menu')).some((m) => m.open);
+          if (hasOpenMenu) {
+            closeOpenMenus(null);
+            return;
+          }
+          const prog = $('#sg-sync-progress');
+          if (prog && prog.classList && prog.classList.contains('show') && !prog.classList.contains('active')) {
+            hideSyncProgress();
+            return;
+          }
+          if (settingsModalOpen) {
+            closeSettingsModal({ restoreFocus: true });
+            return;
+          }
+          if (selectedSpineKey) {
+            const prevSpine = selectedSpineKey;
+            selectedSpineKey = null;
+            renderBooks({ reuseRows: true, anchorKey: prevSpine });
+          }
+        }
+      };
+      document.addEventListener('click', onDocClick);
+      document.addEventListener('keydown', onDocKeydown);
+      container.__sgCleanup = () => {
+        if (typeof document.removeEventListener === 'function') {
+          document.removeEventListener('click', onDocClick);
+          document.removeEventListener('keydown', onDocKeydown);
+        }
+      };
     }
 
     await loadLocalState();
     renderAll();
-    if (!cookieMap._storygraph_session) {
-      const details = $('#sg-account-details');
-      if (details) details.open = true;
+    syncSettingsModalDom();
+    updateSettingsDot();
+    if (localLoadWarnings.length > 0) {
+      setBanner(localLoadWarnings.join(' '), 'err');
     }
   });
 })();

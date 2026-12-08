@@ -187,6 +187,7 @@ function buildMockStoryGraphHtml(urlStr, csrfToken, state) {
   if (u.pathname === '/' || u.pathname === '/currently-reading') {
     const pad = '<!-- padding -->'.repeat(5000); // > 64 KB to match real homepage size
     return `<!DOCTYPE html><html><head><title>The StoryGraph</title><meta name="csrf-token" content="${csrfToken}"></head><body>
+      <nav><a href="/to-read/mockuser">To-Read</a><a href="/profile/mockuser">Profile</a></nav>
       <h2>Current Reads</h2>
       <div>
         <div class="book-pane">
@@ -201,6 +202,36 @@ function buildMockStoryGraphHtml(urlStr, csrfToken, state) {
         </div>
       </div>
       ${pad}
+    </body></html>`;
+  }
+  if (u.pathname === '/profile' || u.pathname.startsWith('/profile/')) {
+    return `<!DOCTYPE html><html><head><title>mockuser | The StoryGraph</title><meta name="csrf-token" content="${csrfToken}"></head><body>
+      <div class="reading-goals-box">
+        <h2>2026 Reading Goals</h2>
+        <div><span>PAGES</span><div><span>6,478</span>/10,000 pages</div><span>65%</span></div>
+        <div><span>BOOKS</span><div><span>12</span>/24 books</div><span>50%</span></div>
+      </div>
+    </body></html>`;
+  }
+  if (u.pathname === '/to-read' || u.pathname.startsWith('/to-read/')) {
+    return `<!DOCTYPE html><html><head><title>To-Read - The StoryGraph</title><meta name="csrf-token" content="${csrfToken}"></head><body>
+      <h1>To-Read Pile</h1>
+      <div class="book-pane">
+        <div class="book-cover"><img alt="The Silent Patient" src="https://cdn.thestorygraph.com/cover-silent-patient"></div>
+        <div class="book-title-author-and-series">
+          <a href="/books/book-toread-1">The Silent Patient</a>
+          <a href="/authors/alex-michaelides">Alex Michaelides</a>
+        </div>
+        <p class="text-xs">336 pages</p>
+      </div>
+      <div class="book-pane">
+        <div class="book-cover"><img alt="Project Hail Mary" src="https://cdn.thestorygraph.com/cover-hail-mary"></div>
+        <div class="book-title-author-and-series">
+          <a href="/books/book-toread-2">Project Hail Mary</a>
+          <a href="/authors/andy-weir">Andy Weir</a>
+        </div>
+        <p class="text-xs">496 pages</p>
+      </div>
     </body></html>`;
   }
   if (u.pathname === '/browse') {
