@@ -141,14 +141,16 @@ class MiniElement {
 
 class MiniDOMParser {
   parseFromString(html) {
+    const str = String(html || '');
+    const lower = str.toLowerCase();
     const root = new MiniElement('#root', {}, null);
     let cur = root;
     const tokenRx = /<!--[\s\S]*?-->|<!DOCTYPE[^>]*>|<\/([a-zA-Z0-9_-]+)\s*>|<([a-zA-Z0-9_-]+)([^>]*?)(\/?)>/gi;
     let lastIndex = 0;
     let m;
-    while ((m = tokenRx.exec(html))) {
+    while ((m = tokenRx.exec(str))) {
       if (m.index > lastIndex) {
-        cur._textParts.push(html.slice(lastIndex, m.index));
+        cur._textParts.push(str.slice(lastIndex, m.index));
       }
       lastIndex = tokenRx.lastIndex;
       if (m[1]) {
@@ -160,6 +162,17 @@ class MiniDOMParser {
         if (scan && scan.tagName === closeTag) cur = scan.parentElement;
       } else if (m[2]) {
         const tag = m[2].toLowerCase();
+        if (tag === 'style' && !m[4]) {
+          const closeIdx = lower.indexOf('</style', lastIndex);
+          if (closeIdx === -1) {
+            lastIndex = str.length;
+            break;
+          }
+          const closeEnd = str.indexOf('>', closeIdx + 7);
+          lastIndex = closeEnd === -1 ? str.length : closeEnd + 1;
+          tokenRx.lastIndex = lastIndex;
+          continue;
+        }
         const el = new MiniElement(tag, parseAttrs(m[3] || ''), cur);
         cur.children.push(el);
         cur._textParts.push(el);
@@ -168,8 +181,8 @@ class MiniDOMParser {
         }
       }
     }
-    if (lastIndex < html.length) {
-      cur._textParts.push(html.slice(lastIndex));
+    if (lastIndex < str.length) {
+      cur._textParts.push(str.slice(lastIndex));
     }
     return root;
   }
@@ -1686,6 +1699,40 @@ async function runTests() {
     const noteQuotesOnly = sg.formatSessionJournalNote({ quotes: ['Plain quote.'] }, false, 'X4 Pro');
     assert.equal(noteQuotesOnly, '> "Plain quote."');
 
+    // Quotes Browser pure helpers + device.json reader.session-only check
+    const groupedClips = sg.filterAndGroupClippings(parsedClips, {
+      query: 'distressed',
+      rows: [{ key: '/Books/Daily Stoic.epub', title: 'The Daily Stoic: 366 Meditations', mapping: { bookId: 'sg-stoic' } }]
+    });
+    assert.equal(groupedClips.totalCount, 2);
+    assert.equal(groupedClips.filteredCount, 1);
+    assert.equal(groupedClips.groups.length, 1);
+    assert.equal(groupedClips.groups[0].matchedRow?.mapping?.bookId, 'sg-stoic');
+    const mdClips = sg.buildClippingsMarkdown(groupedClips.groups);
+    assert.ok(
+      mdClips.includes('# Reading Highlights & Quotes') &&
+        mdClips.includes('## The Daily Stoic: 366 Meditations') &&
+        mdClips.includes('> “When you are distressed, check your judgment.”'),
+      `buildClippingsMarkdown must format grouped highlights cleanly, got: ${mdClips}`
+    );
+    const quotesBrowserRes = sg.renderQuotesBrowserHtml(parsedClips, {
+      loaded: true,
+      rows: [{ key: '/Books/Daily Stoic.epub', title: 'The Daily Stoic: 366 Meditations', mapping: { bookId: 'sg-stoic', postedClipIds: [] } }]
+    });
+    assert.ok(
+      quotesBrowserRes.html.includes('sg-qgroup') &&
+        quotesBrowserRes.html.includes('sg-qitem') &&
+        quotesBrowserRes.html.includes('data-quotes-act="copy"') &&
+        quotesBrowserRes.html.includes('data-quotes-act="post"'),
+      'renderQuotesBrowserHtml must render grouped quote cards with Copy & Post buttons'
+    );
+    assert.ok(sg.renderPluginShellHtml().includes('id="sg-quotes-details"'), 'renderPluginShellHtml must include standalone Quotes Browser drawer');
+    const devManifest = JSON.parse(await fs.readFile(path.join(__dirname, '..', 'storygraph-sync.crosspoint-plugin', 'device.json'), 'utf8'));
+    assert.ok(
+      devManifest.events && devManifest.events['reader.session'] && !devManifest.events['reader.exit'],
+      'device.json must subscribe to reader.session only (avoiding duplicate reader.exit outbox writes)'
+    );
+
     // 7b. Reading pace/ETA, yearly goals, current-read auto-match, cookie-free backup, CSV export, skipped pruning
     const paceRes = sg.computeBookReadingPace(
       { devicePercent: 50, durationSeconds: 3600, mapping: { status: 'currently-reading', pageCount: 300 } },
@@ -1771,7 +1818,24 @@ async function runTests() {
     // 7c. Unit checks: Milestone 2 & 3 (Core UI builders, Stats v2, Yearly Archives, Shelf parser, Batch Quick Link)
     const caseSvg = sg.renderCaseDecorHtml();
     assert.ok(caseSvg.includes('<svg') && caseSvg.includes('viewBox="0 0 36 48"'), 'Case decor SVG must move cleanly to core');
-    assert.ok(sg.PLUGIN_CSS.includes('.sg-heatmap-grid') && sg.PLUGIN_CSS.includes('.sg-tod-bar') && sg.PLUGIN_CSS.includes('.sg-quick-bar'), 'PLUGIN_CSS must include v2 styles');
+    assert.ok(
+      sg.PLUGIN_CSS.includes('.sg-heatmap-grid') &&
+        sg.PLUGIN_CSS.includes('.sg-tod-bar') &&
+        sg.PLUGIN_CSS.includes('.sg-quick-bar') &&
+        sg.PLUGIN_CSS.includes('.sg-mbar-fill.sg-mbar-has::before') &&
+        sg.PLUGIN_CSS.includes('.sg-progress-fill::after') &&
+        sg.PLUGIN_CSS.includes('.sg-sync-fill::after') &&
+        sg.PLUGIN_CSS.includes('.sg-bar-empty::after') &&
+        sg.PLUGIN_CSS.includes('data-shelf-theme="walnut"') &&
+        sg.PLUGIN_CSS.includes('data-shelf-theme="slate"') &&
+        sg.PLUGIN_CSS.includes('data-bar-theme="amber"') &&
+        sg.PLUGIN_CSS.includes('data-bar-theme="ocean"') &&
+        sg.PLUGIN_CSS.includes('data-bar-theme="sakura"'),
+      'PLUGIN_CSS must include v2, pixelated bar, and shelf/bar theme styles'
+    );
+    const styleSkipDoc = new MiniDOMParser().parseFromString('<style>body > .a { color: red }</style><div id="ok">Hi</div>');
+    assert.equal(styleSkipDoc.children.length, 1);
+    assert.equal(styleSkipDoc.textContent, 'Hi');
 
     const toReadHtmlUnit = `<div class="book-pane">
       <div class="book-title-author-and-series"><a href="/books/tr-1">Book One</a><a href="/authors/a1">Alice</a></div>
@@ -1818,6 +1882,61 @@ async function runTests() {
     assert.ok(v2StatsUnit.avgPagesPerHour > 0, 'Stats v2 must compute weighted pages/hour');
     assert.equal(v2StatsUnit.timeOfDayTotal, 1800);
     assert.ok(v2StatsUnit.availableYears.includes('2025'), 'Stats v2 must merge extraYears');
+    assert.equal(v2StatsUnit.dayOfWeek.length, 7);
+    assert.equal(v2StatsUnit.dayOfWeek[1].label, 'Tue');
+    assert.equal(v2StatsUnit.dayOfWeek[1].seconds, 1800);
+    assert.equal(v2StatsUnit.topDow && v2StatsUnit.topDow.label, 'Tue');
+    assert.equal(v2StatsUnit.records.longestSession && v2StatsUnit.records.longestSession.durationSeconds, 1800);
+    assert.equal(v2StatsUnit.records.biggestDay && v2StatsUnit.records.biggestDay.date, '2026-11-24');
+
+    const recStatsUnit = sg.computeReadingStats(
+      [
+        {
+          key: '/Books/Short Story.epub',
+          sdPath: '/Books/Short Story.epub',
+          title: 'Short Story',
+          mapping: { bookId: 'b-short', pageCount: 120, status: 'read', lastSyncedStartDate: '2026-10-01', lastSyncedFinishDate: '2026-10-02' }
+        },
+        {
+          key: '/Books/Long Epic.epub',
+          sdPath: '/Books/Long Epic.epub',
+          title: 'Long Epic',
+          mapping: { bookId: 'b-long', pageCount: 640, status: 'read', lastSyncedStartDate: '2026-10-05', lastSyncedFinishDate: '2026-10-12' }
+        }
+      ],
+      {
+        version: 2,
+        books: {
+          '/Books/Short Story.epub': {
+            sessions: [
+              { sessionId: 'r1', recordType: 'reading_session', date: '2026-10-01', startPercent: 0, endPercent: 60, durationSeconds: 2400, syncStatus: 'synced' },
+              { sessionId: 'r2', recordType: 'reading_session', date: '2026-10-02', startPercent: 60, endPercent: 100, durationSeconds: 900, syncStatus: 'synced' }
+            ]
+          }
+        }
+      },
+      { year: 2026, todayIso: '2026-11-24' }
+    );
+    assert.equal(recStatsUnit.records.longestSession.durationSeconds, 2400);
+    assert.equal(recStatsUnit.records.longestSession.title, 'Short Story');
+    assert.equal(recStatsUnit.records.biggestDay.date, '2026-10-01');
+    assert.equal(recStatsUnit.records.thickestBook.title, 'Long Epic');
+    assert.equal(recStatsUnit.records.thickestBook.pages, 640);
+    assert.equal(recStatsUnit.records.thinnestBook.title, 'Short Story');
+    assert.equal(recStatsUnit.records.fastestBook.title, 'Short Story');
+    assert.equal(recStatsUnit.records.fastestBook.days, 2);
+    assert.equal(recStatsUnit.records.fastestBook.pagesPerDay, 60);
+    const recHtmlUnit = sg.renderReadingStatsHtml(recStatsUnit, { yearlyGoals: {}, formatDuration: sg.formatDuration });
+    assert.ok(
+      recHtmlUnit.includes('sg-dow-grid') &&
+        recHtmlUnit.includes('Reading by day of week') &&
+        recHtmlUnit.includes('sg-records-box') &&
+        recHtmlUnit.includes('Longest Sitting') &&
+        recHtmlUnit.includes('Biggest Day') &&
+        recHtmlUnit.includes('Thickest Book') &&
+        recHtmlUnit.includes('Fastest Finish'),
+      'renderReadingStatsHtml must render Day-of-Week breakdown and Personal Records'
+    );
     const v2HtmlUnit = sg.renderReadingStatsHtml(v2StatsUnit, { yearlyGoals: {}, formatDuration: sg.formatDuration });
     assert.ok(
       v2HtmlUnit.includes('sg-heatmap-grid') &&
@@ -1857,6 +1976,7 @@ async function runTests() {
     assert.equal(hpWithProfile.profileUrl, 'https://app.thestorygraph.com/profile/zosick');
     const pagesGoalUnit = sg.computeYearlyGoalProgress(6478, 10000, '2026', new Date('2026-07-02T12:00:00'), 'pages');
     assert.equal(pagesGoalUnit.pct, 65);
+    assert.equal(pagesGoalUnit.expectedPct, 50);
     assert.ok(pagesGoalUnit.paceLabel.includes('pages ahead'), `Expected pages pace label, got "${pagesGoalUnit.paceLabel}"`);
     const v2WithSgGoalsHtml = sg.renderReadingStatsHtml(v2StatsUnit, {
       yearlyGoals: {},
@@ -1869,8 +1989,28 @@ async function runTests() {
         v2WithSgGoalsHtml.includes('6,478 / 10,000 pages (65%)') &&
         v2WithSgGoalsHtml.includes('12 / 24 books (50%)') &&
         v2WithSgGoalsHtml.includes('42.5 / 100 hrs (43%)') &&
-        v2WithSgGoalsHtml.includes('Edit on StoryGraph'),
-      'Stats v2 HTML must render StoryGraph Books/Pages/Hours goals + Sync Goals button'
+        v2WithSgGoalsHtml.includes('Edit on StoryGraph') &&
+        v2WithSgGoalsHtml.includes('class="sg-goal-bar"') &&
+        v2WithSgGoalsHtml.includes('role="progressbar"') &&
+        v2WithSgGoalsHtml.includes('aria-valuenow="65"') &&
+        v2WithSgGoalsHtml.includes('class="sg-goal-fill"') &&
+        v2WithSgGoalsHtml.includes('width:65%') &&
+        v2WithSgGoalsHtml.includes('width:50%') &&
+        v2WithSgGoalsHtml.includes('width:43%') &&
+        (String(v2StatsUnit.year) !== String(new Date().getFullYear()) || v2WithSgGoalsHtml.includes('sg-goal-pace')),
+      'Stats v2 HTML must render StoryGraph Books/Pages/Hours pixelated goal bars + Sync Goals button'
+    );
+    const goalEdgeHtml = sg.renderReadingStatsHtml(
+      { ...v2StatsUnit, year: '2025', booksRead: 12 },
+      {
+        yearlyGoals: { 2025: 12 },
+        storygraphGoals: { 2025: { pages: { current: 0, target: 5000 } } },
+        formatDuration: sg.formatDuration
+      }
+    );
+    assert.ok(
+      goalEdgeHtml.includes('sg-goal-empty') && goalEdgeHtml.includes('sg-goal-done'),
+      'Goal bars must mark 0% with sg-goal-empty and 100% with sg-goal-done'
     );
 
     // 8. UI regression test: Browser cookie flow, cookie badge, and Cloudflare/empty-cookie errors
@@ -1934,8 +2074,7 @@ async function runTests() {
         this._text = String(val == null ? '' : val);
       }
       set innerHTML(html) {
-        const cleaned = String(html || '').replace(/<style[\s\S]*?<\/style>/gi, '');
-        const parsed = new MiniDOMParser().parseFromString(cleaned);
+        const parsed = new MiniDOMParser().parseFromString(String(html || ''));
         const convert = (node, parent) => {
           const out = new MockUiElement(node.tagName, node.attrs, parent);
           const parts = [];
@@ -2018,6 +2157,47 @@ async function runTests() {
       }
       select() {}
       setSelectionRange() {}
+      getContext(type) {
+        if (this.tagName !== 'canvas' || type !== '2d') return null;
+        if (this._ctx2d) return this._ctx2d;
+        const grad = () => ({ addColorStop() {} });
+        const self = this;
+        self._drawCount = 0;
+        this._ctx2d = {
+          fillStyle: '#000',
+          strokeStyle: '#000',
+          lineWidth: 1,
+          font: '16px sans-serif',
+          textAlign: 'left',
+          createLinearGradient: grad,
+          createRadialGradient: grad,
+          fillRect() { self._drawCount++; },
+          strokeRect() { self._drawCount++; },
+          beginPath() {},
+          moveTo() {},
+          lineTo() {},
+          quadraticCurveTo() {},
+          closePath() {},
+          fill() { self._drawCount++; },
+          stroke() { self._drawCount++; },
+          save() {},
+          restore() {},
+          clip() {},
+          drawImage() { self._drawCount++; },
+          fillText() { self._drawCount++; },
+          measureText(t) { return { width: String(t || '').length * 10 }; }
+        };
+        return this._ctx2d;
+      }
+      toBlob(cb, mime = 'image/png') {
+        if (this._ownerSandbox && this._ownerSandbox.__SG_MOCK_TAINT_ONCE) {
+          this._ownerSandbox.__SG_MOCK_TAINT_ONCE = false;
+          const err = new Error('Tainted canvases may not be exported.');
+          err.name = 'SecurityError';
+          throw err;
+        }
+        cb(new Blob(['PNGDATA'], { type: mime }));
+      }
     }
 
     const store = new Map();
@@ -2047,7 +2227,38 @@ async function runTests() {
         removeItem: (k) => { store.delete(k); }
       },
       window: { confirm: () => true },
-      document: { createElement: (tag) => new MockUiElement(tag) },
+      URL: {
+        _seq: 0,
+        createObjectURL(blob) {
+          this._seq += 1;
+          return `blob:mock/${this._seq}/${(blob && blob.type) || 'bin'}`;
+        },
+        revokeObjectURL() {}
+      },
+      Image: class MockImage {
+        set src(val) {
+          this._src = val;
+          if (String(val || '').startsWith('blob:')) {
+            this.naturalWidth = 200;
+            this.naturalHeight = 300;
+            if (typeof this.onload === 'function') this.onload();
+          } else {
+            this.naturalWidth = 0;
+            this.naturalHeight = 0;
+            if (typeof this.onerror === 'function') this.onerror();
+          }
+        }
+        get src() {
+          return this._src || '';
+        }
+      },
+      document: {
+        createElement: (tag) => {
+          const el = new MockUiElement(tag);
+          el._ownerSandbox = uiSandbox;
+          return el;
+        }
+      },
       showWebConfirm: async () => {
         confirmCalls += 1;
         return confirmResult;
@@ -2282,18 +2493,18 @@ async function runTests() {
     await booksListEl.trigger('click', { target: removeDuneBtn });
     assert.ok(!booksListEl.textContent.includes('Dune'), 'Expected staged Dune row to be removed cleanly');
 
-    // 9. Sync All progress bar & single per-batch confirmation (plus Overwrite lower/0% toggle)
+    // 9. Sync All progress bar & single per-batch confirmation
     forceCloudflare = false;
     const syncAllBtn = mockContainer.querySelector('#sg-sync-all');
     const refreshBtn = mockContainer.querySelector('#sg-refresh');
-    const overwriteCheck = mockContainer.querySelector('#sg-overwrite-lower');
     const syncProgEl = mockContainer.querySelector('#sg-sync-progress');
     const syncFillEl = mockContainer.querySelector('#sg-sync-fill');
     const syncTextEl = mockContainer.querySelector('#sg-sync-text');
     const wrapEl = mockContainer.querySelector('.sg-wrap');
+    assert.equal(mockContainer.querySelector('#sg-overwrite-lower'), null, 'Overwrite lower/0% checkbox must be removed');
     assert.ok(
-      syncAllBtn && refreshBtn && overwriteCheck && syncProgEl && syncFillEl && syncTextEl && wrapEl,
-      'Sync progress bar and overwrite toggle must render'
+      syncAllBtn && refreshBtn && syncProgEl && syncFillEl && syncTextEl && wrapEl,
+      'Sync progress bar must render'
     );
 
     const seedBothLower = async (lawsSynced = 95, stoicSynced = 95) => {
@@ -2368,24 +2579,13 @@ async function runTests() {
     assert.equal(syncFillEl.style.width, '100%');
     assert.ok(bannerEl.textContent.includes('2 synced'), `Expected 2 synced, got "${bannerEl.textContent}"`);
 
-    // Case 3: Refresh hides completed progress bar; checked Overwrite toggle gives 0 prompts
+    // Case 3: Refresh hides completed progress bar
     sgState.books['book-daily-laws'].lastReachedPercent = 50;
     sgState.books['book-daily-laws'].lastReachedPages = 232;
     sgState.books['book-daily-stoic'].lastReachedPercent = 40;
     sgState.books['book-daily-stoic'].lastReachedPages = 166;
     await seedBothLower(95, 95);
     assert.equal(syncProgEl.classList.contains('show'), false, 'Expected Refresh to hide completed progress bar');
-    overwriteCheck.checked = true;
-    await overwriteCheck.trigger('change');
-    assert.equal(store.get('sgSync.overwriteLower'), '1');
-    confirmCalls = 0;
-    await syncAllBtn.trigger('click');
-    await waitForLong(
-      () => !wrapEl.classList.contains('sg-busy') && !verifyBtn.disabled && bannerEl.className.includes('sg-ok'),
-      'Expected Sync All with overwrite toggle to finish'
-    );
-    assert.equal(confirmCalls, 0, 'Expected 0 prompts when Overwrite lower/0% without asking is checked');
-    assert.equal(syncFillEl.style.width, '100%');
 
     // Case 4: Gzipped 45 KB StoryGraph POSTs: to-read -> currently-reading -> progress, and 100% to-read -> direct read in 1 POST
     sgState.books['book-mt-9'].statusLabel = 'to-read';
@@ -4331,7 +4531,7 @@ async function runTests() {
     const toolsBadge = mockContainer.querySelector('#sg-tools-badge');
     const settingsFile = mockContainer.querySelector('#sg-settings-file');
     assert.ok(sessionPill && headerMeter && cookieToggle && toolsDetails && toolsBadge && settingsFile, 'Case 13: Tier 2 UI controls must render');
-    assert.ok(toolsDetails.querySelector('#sg-clean-journals') && toolsDetails.querySelector('#sg-compact') && toolsDetails.querySelector('#sg-auto-compact') && toolsDetails.querySelector('#sg-overwrite-lower'), 'Case 13: Maintenance tools & preferences live inside Tools & Preferences drawer');
+    assert.ok(toolsDetails.querySelector('#sg-clean-journals') && toolsDetails.querySelector('#sg-compact') && toolsDetails.querySelector('#sg-auto-compact'), 'Case 13: Maintenance tools & preferences live inside Tools & Preferences drawer');
     assert.ok(headerMeter.textContent.includes('/ 4.0 KB'), `Case 13: Expected header meter text, got "${headerMeter.textContent}"`);
     assert.equal(cookieToggle.textContent, 'Show');
     await cookieToggle.trigger('click', { target: cookieToggle });
@@ -4413,7 +4613,7 @@ async function runTests() {
     const savedMapWithPrefs = JSON.parse(virtualFiles.get('storygraph-map.json').toString('utf8'));
     assert.equal(savedMapWithPrefs.prefs.cookieHeader, undefined, 'Case 14b: Cookies must never be saved to SD prefs');
     assert.equal(savedMapWithPrefs.prefs.userAgent, undefined, 'Case 14b: User-Agent must never be saved to SD prefs');
-    for (const k of ['sgSync.deviceLabel', 'sgSync.journalNotes', 'sgSync.autoCompact', 'sgSync.overwriteLower']) {
+    for (const k of ['sgSync.deviceLabel', 'sgSync.journalNotes', 'sgSync.autoCompact']) {
       uiSandbox.localStorage.removeItem(k);
     }
     await refreshBtn.trigger('click');
@@ -5981,6 +6181,8 @@ async function runTests() {
     await statsBody24.trigger('click', { target: goalBtn25 });
     const goalBox25 = statsBody24.querySelector('.sg-goal-box');
     assert.ok(goalBox25 && goalBox25.textContent.includes('/ 10 books'), `Case 25b: Expected goal progress bar, got "${goalBox25 && goalBox25.textContent}"`);
+    const goalBar25 = goalBox25.querySelector('.sg-goal-bar');
+    assert.ok(goalBar25 && goalBar25.querySelector('.sg-goal-fill'), 'Case 25b: Expected .sg-goal-bar .sg-goal-fill element');
     await waitForLong(() => {
       const raw = virtualFiles.get('storygraph-map.json');
       return raw && Object.values(JSON.parse(raw.toString('utf8')).prefs?.yearlyGoals || {}).includes(10);
@@ -6236,7 +6438,11 @@ async function runTests() {
     await statsBody24.trigger('click', { target: syncGoalsBtn26 });
     await waitForLong(() => !wrapEl.classList.contains('sg-busy') && statsBody24.textContent.includes('6,478 / 10,000 pages'), 'Case 26f: Sync Goals must render StoryGraph Pages & Books goals in Stats');
     assert.ok(statsBody24.textContent.includes('12 / 24 books (50%)'), `Case 26f: Expected Books goal in Stats, got "${statsBody24.textContent}"`);
+    assert.ok(statsBadge24.textContent.includes('65% goal'), `Case 26f: Expected active goal % in collapsed Stats badge, got "${statsBadge24.textContent}"`);
     assert.ok(statsBody24.textContent.includes('Edit on StoryGraph'), 'Case 26f: Expected Edit on StoryGraph profile link');
+    const goalBox26 = statsBody24.querySelector('.sg-goal-box');
+    const goalBar26 = goalBox26 && goalBox26.querySelector('.sg-goal-bar');
+    assert.ok(goalBar26 && goalBar26.querySelector('.sg-goal-fill'), 'Case 26f: Expected .sg-goal-bar .sg-goal-fill element');
     await waitForLong(() => {
       const raw = virtualFiles.get('storygraph-map.json');
       if (!raw) return false;
@@ -6244,6 +6450,461 @@ async function runTests() {
       return p.storygraphGoals && p.storygraphGoals['2026']?.pages?.target === 10000 && p.storygraphGoals['2026']?.books?.target === 24;
     }, 'Case 26f: StoryGraph Reading Goals must persist to storygraph-map.json prefs');
     await syncDismissBtn.trigger('click');
+
+    // Case 27: Standalone Highlights & Quotes Browser (lazy load, search, book filter, and Post to StoryGraph)
+    const quotesDetails27 = mockContainer.querySelector('#sg-quotes-details');
+    const quotesBadge27 = mockContainer.querySelector('#sg-quotes-badge');
+    const quotesList27 = mockContainer.querySelector('#sg-quotes-list');
+    const quotesSearch27 = mockContainer.querySelector('#sg-quotes-search');
+    const quotesBook27 = mockContainer.querySelector('#sg-quotes-book');
+    const quotesExport27 = mockContainer.querySelector('#sg-quotes-export');
+    assert.ok(quotesDetails27 && quotesBadge27 && quotesList27 && quotesSearch27 && quotesBook27 && quotesExport27, 'Case 27: Quotes Browser shell elements must exist');
+    quotesDetails27.open = true;
+    await quotesDetails27.trigger('toggle');
+    await waitForLong(
+      () => quotesList27.textContent.includes('First real highlight') && quotesList27.textContent.includes('Focus on what you control.'),
+      'Case 27: Expanding Highlights & Quotes must lazy-load both books from /My Clippings.txt'
+    );
+    assert.ok(quotesBadge27.textContent.includes('2 highlights · 2 books'), `Case 27: Expected badge count, got "${quotesBadge27.textContent}"`);
+    assert.equal(quotesExport27.disabled, false, 'Case 27: Export (.md) button must enable once highlights load');
+
+    quotesSearch27.value = 'Focus on what you control';
+    await quotesSearch27.trigger('input', { target: quotesSearch27 });
+    assert.ok(
+      quotesList27.textContent.includes('Focus on what you control.') && !quotesList27.textContent.includes('First real highlight'),
+      'Case 27: Search input must filter highlights live'
+    );
+    quotesSearch27.value = '';
+    await quotesSearch27.trigger('input', { target: quotesSearch27 });
+
+    quotesBook27.value = 'sample non fiction a';
+    await quotesBook27.trigger('change', { target: quotesBook27 });
+    assert.ok(
+      quotesList27.textContent.includes('First real highlight') && !quotesList27.textContent.includes('Focus on what you control.'),
+      'Case 27: Book dropdown must filter highlights to the selected book'
+    );
+
+    const postBtn27 = quotesList27.querySelector('button[data-quotes-act="post"]');
+    assert.ok(postBtn27, 'Case 27: Linked book highlight must expose Post button inside Quotes Browser');
+    confirmResult = true;
+    const postCountBefore27 = sgState.posts.length;
+    await quotesList27.trigger('click', { target: postBtn27 });
+    await waitForLong(
+      () =>
+        !wrapEl.classList.contains('sg-busy') &&
+        sgState.posts.length > postCountBefore27 &&
+        quotesList27.querySelector('button[data-quotes-act="post"]')?.textContent.includes('Posted'),
+      'Case 27: Posting highlight from Quotes Browser must submit to StoryGraph and mark Posted ✓'
+    );
+    await syncDismissBtn.trigger('click');
+
+    // Case 28: Personal Records & Day-of-Week Breakdown rendered inside Reading Stats
+    const dowGrid28 = statsBody24.querySelector('.sg-dow-grid');
+    assert.ok(dowGrid28 && dowGrid28.querySelectorAll('.sg-dow-col').length === 7, 'Case 28: Expected 7 Mon-Sun columns in .sg-dow-grid');
+    assert.ok(dowGrid28.textContent.includes('Mon') && dowGrid28.textContent.includes('Sun'), 'Case 28: Expected Mon-Sun labels in Day-of-Week chart');
+    const recordsBox28 = statsBody24.querySelector('.sg-records-box');
+    assert.ok(recordsBox28 && recordsBox28.querySelectorAll('.sg-rec-card').length >= 2, 'Case 28: Expected Personal Records cards inside #sg-stats-body');
+
+    // Case 29: Bookshelf & Bar Theme Switcher updates DOM attributes & persists to SD prefs
+    const shelfThemeSel29 = mockContainer.querySelector('#sg-shelf-theme');
+    const barThemeSel29 = mockContainer.querySelector('#sg-bar-theme');
+    const syncProgEl29 = mockContainer.querySelector('#sg-sync-progress');
+    assert.ok(shelfThemeSel29 && barThemeSel29 && syncProgEl29, 'Case 29: Theme selectors must exist');
+    shelfThemeSel29.value = 'walnut';
+    await shelfThemeSel29.trigger('change', { target: shelfThemeSel29 });
+    barThemeSel29.value = 'ocean';
+    await barThemeSel29.trigger('change', { target: barThemeSel29 });
+    assert.equal(wrapEl.getAttribute('data-shelf-theme'), 'walnut');
+    assert.equal(wrapEl.getAttribute('data-bar-theme'), 'ocean');
+    assert.equal(syncProgEl29.getAttribute('data-bar-theme'), 'ocean');
+    await waitForLong(() => {
+      const raw = virtualFiles.get('storygraph-map.json');
+      if (!raw) return false;
+      const p = JSON.parse(raw.toString('utf8')).prefs || {};
+      return p.shelfTheme === 'walnut' && p.barTheme === 'ocean';
+    }, 'Case 29: shelfTheme & barTheme must persist to storygraph-map.json prefs');
+
+    // Case 30: Journal "No date" + cumulative delta cleanup (Rule 4 & Rule 5), removeBookAction, edition switch re-queue, and To-Read URL preference
+    const spHtml =
+      '<html><body><span class="journal-entry-panes">' +
+      '<div class="mb-3"><p>Random undated text <a href="/journal_entries/je-bad/edit">Edit</a></p><span>note</span></div>' +
+      '<div class="mb-3"><p>8 December 2026 <a href="/journal_entries/sp-start/edit">Edit</a></p><span>Started reading</span></div>' +
+      '<div class="mb-3"><p>8 December 2026 <a href="/journal_entries/sp-1/edit">Edit</a></p><div>1%</div><p>3 pages read (3 pages out of 325)</p><div class="trix-content">s1</div></div>' +
+      '<div class="mb-3"><p>8 December 2026 <a href="/journal_entries/sp-2/edit">Edit</a></p><div>1%</div><p>3 pages read (3 pages out of 325)</p><div class="trix-content">s2</div></div>' +
+      '<div class="mb-3"><p>8 December 2026 <a href="/journal_entries/sp-3/edit">Edit</a></p><div>10%</div><p>33 pages read (33 pages out of 325)</p><div class="trix-content">s3</div></div>' +
+      '<div class="mb-3"><p>9 December 2026 <a href="/journal_entries/sp-4/edit">Edit</a></p><div>21%</div><p>68 pages read (68 pages out of 325)</p><div class="trix-content">s4</div></div>' +
+      '<div class="mb-3"><p>9 December 2026 <a href="/journal_entries/sp-5/edit">Edit</a></p><div>24%</div><p>78 pages read (78 pages out of 325)</p><div class="trix-content">s5</div></div>' +
+      '<div class="mb-3"><p>9 December 2026 <a href="/journal_entries/sp-6/edit">Edit</a></p><div>29%</div><p>94 pages read (94 pages out of 325)</p><div class="trix-content">s6</div></div>' +
+      '<div class="mb-3"><p>10 December 2026 <a href="/journal_entries/sp-7/edit">Edit</a></p><div>44%</div><p>143 pages read (143 pages out of 325)</p><div class="trix-content">s7</div></div>' +
+      '<div class="mb-3"><p>10 December 2026 <a href="/journal_entries/sp-8/edit">Edit</a></p><div>53%</div><p>172 pages read (172 pages out of 325)</p><div class="trix-content">s8</div></div>' +
+      '<div class="mb-3"><p>11 December 2026 <a href="/journal_entries/sp-fin/edit">Edit</a></p><span>Finished</span><p>0 pages read (325 pages out of 325)</p></div>' +
+      '<div class="mb-3"><p>11 December 2026 <a href="/journal_entries/sp-9/edit">Edit</a></p><div>100%</div><p>325 pages read (325 pages out of 325)</p><div class="trix-content">s9</div></div>' +
+      '<div class="mb-3"><p>No date <a href="/journal_entries/sp-nd-s/edit">Edit</a></p><span>Started reading</span></div>' +
+      Array.from({ length: 9 }, (_, i) =>
+        `<div class="mb-3"><p>No date <a href="/journal_entries/sp-nd-f${i}/edit">Edit</a></p><span>Finished</span><p>325 pages read (325 pages out of 325)</p></div>`
+      ).join('') +
+      '</span></body></html>';
+    const spParsed = sg.parseStoryGraphJournalPage(spHtml);
+    assert.equal(spParsed.entries.length, 21, 'Case 30: Should parse all 21 dated + No date entries and skip undated noise');
+    const ndEntries30 = spParsed.entries.filter((e) => e.noDate);
+    assert.equal(ndEntries30.length, 10);
+    assert.equal(ndEntries30[0].date, null);
+    assert.equal(ndEntries30[0].statusKind, 'started');
+    assert.equal(ndEntries30[1].statusKind, 'finished');
+
+    const spPlan = sg.planJournalCleanup(spParsed.entries);
+    assert.deepEqual(
+      Array.from(spPlan.deletes, (d) => d.entryId),
+      ['sp-nd-s', ...Array.from({ length: 9 }, (_, i) => `sp-nd-f${i}`)],
+      'Case 30: Rule 4 must delete all 10 No date status entries while keeping dated ones'
+    );
+    assert.equal(spPlan.updates.length, 8, 'Case 30: Rule 5 must repair all 8 cumulative progress entries');
+    assert.deepEqual(
+      Array.from(spPlan.updates, (u) => [u.entryId, u.pagesRead, u.note]),
+      [
+        ['sp-2', 0, 's2'],
+        ['sp-3', 30, 's3'],
+        ['sp-4', 35, 's4'],
+        ['sp-5', 10, 's5'],
+        ['sp-6', 16, 's6'],
+        ['sp-7', 49, 's7'],
+        ['sp-8', 29, 's8'],
+        ['sp-9', 153, 's9']
+      ]
+    );
+    const repairedTotal30 = 3 + spPlan.updates.reduce((acc, u) => acc + u.pagesRead, 0);
+    assert.equal(repairedTotal30, 325, 'Case 30: Repaired deltas must sum exactly to 325 pages');
+
+    // Rule 5 must not alter already-incremental entries or cross a reread boundary (pages < prevPages)
+    const normalAndRereadPlan = sg.planJournalCleanup([
+      { entryId: 'r1', date: '2026-10-01', isStatus: false, percent: 10, pages: 30, pagesDelta: 30, totalPages: 300, note: '' },
+      { entryId: 'r2', date: '2026-10-02', isStatus: false, percent: 20, pages: 60, pagesDelta: 30, totalPages: 300, note: '' },
+      { entryId: 'r3', date: '2026-11-01', isStatus: false, percent: 5, pages: 15, pagesDelta: 15, totalPages: 300, note: '' }
+    ]);
+    assert.equal(normalAndRereadPlan.updates.length, 0);
+
+    // parseStoryGraphBookPage removeBookAction extraction (form + link)
+    const rmFormInfo = sg.parseStoryGraphBookPage(
+      '<html><body><span class="read-status-label">Read</span>' +
+        '<form action="/remove-book?book_id=old-1" method="post"><input type="hidden" name="_method" value="delete"><input type="hidden" name="src" value="book"><button>Remove book</button></form>' +
+        '</body></html>',
+      'old-1'
+    );
+    assert.deepEqual(JSON.parse(JSON.stringify(rmFormInfo.removeBookAction)), {
+      url: 'https://app.thestorygraph.com/remove-book?book_id=old-1',
+      method: 'delete',
+      fields: [['src', 'book']]
+    });
+    const rmLinkInfo = sg.parseStoryGraphBookPage(
+      '<html><body><span class="read-status-label">Read</span>' +
+        '<a href="/update-status.js?book_id=old-2&status=none" data-turbo-method="post">Remove Book</a>' +
+        '</body></html>',
+      'old-2'
+    );
+    assert.deepEqual(JSON.parse(JSON.stringify(rmLinkInfo.removeBookAction)), {
+      url: 'https://app.thestorygraph.com/update-status.js?book_id=old-2&status=none',
+      method: 'post',
+      fields: []
+    });
+
+    // requeueHistoryForEditionSwitch resets synced while preserving skipped
+    const reqHist = {
+      version: 3,
+      books: {
+        '/Books/Switch.epub': {
+          sessions: [
+            { sessionId: 'a', syncStatus: 'synced', syncedToJournal: true, journalEntryId: 'je-a', prePostRemoteIds: ['x'], candidateJournalEntryIds: ['y'] },
+            { sessionId: 'b', syncStatus: 'skipped', syncedToJournal: false, journalEntryId: null }
+          ]
+        }
+      }
+    };
+    const reqCnt = sg.requeueHistoryForEditionSwitch(reqHist, { sdPath: '/Books/Switch.epub', mapping: { sdPath: '/Books/Switch.epub' } });
+    assert.equal(reqCnt, 1);
+    assert.equal(reqHist.books['/Books/Switch.epub'].sessions[0].syncStatus, 'pending');
+    assert.equal(reqHist.books['/Books/Switch.epub'].sessions[0].syncedToJournal, false);
+    assert.equal(reqHist.books['/Books/Switch.epub'].sessions[0].journalEntryId, null);
+    assert.equal(reqHist.books['/Books/Switch.epub'].sessions[1].syncStatus, 'skipped');
+
+    // parseStoryGraphHomepage prefers /to-read/<user> over bare /to-read
+    const hpBareFirst = sg.parseStoryGraphHomepage(
+      '<html><a href="/to-read">To-Read</a><a href="/profile/reader1">Profile</a><a href="/to-read/reader1">My TBR</a></html>'
+    );
+    assert.equal(hpBareFirst.toReadUrl, 'https://app.thestorygraph.com/to-read/reader1');
+    assert.equal(hpBareFirst.profileUrl, 'https://app.thestorygraph.com/profile/reader1');
+
+    // Case 31: Feature 5 — Shareable Monthly / Yearly Wrap-Up Card (.png) + CORS tainted-canvas fallback
+    const unitWrapRows31 = [
+      ...Array.from({ length: 10 }, (_, idx) => ({
+        sdPath: `/Read/Finished-${idx + 1}.epub`,
+        title: `Finished Book ${idx + 1}`,
+        author: `Author ${idx + 1}`,
+        pageCount: 250 + idx * 10,
+        lastDate: idx < 3 ? `2026-11-${String(10 + idx).padStart(2, '0')}` : `2026-08-${String(10 + idx).padStart(2, '0')}`,
+        mapping: {
+          bookId: `wu-${idx + 1}`,
+          status: 'read',
+          coverUrl: idx === 0 ? 'https://cdn.thestorygraph.com/cover-wu-1' : '',
+          lastSyncedFinishDate: idx < 3 ? `2026-11-${String(10 + idx).padStart(2, '0')}` : `2026-08-${String(10 + idx).padStart(2, '0')}`
+        }
+      })),
+      {
+        sdPath: '/Books/Active-Nov.epub',
+        title: 'Active Nov Book',
+        author: 'Author Active',
+        pageCount: 400,
+        devicePercent: 50,
+        mapping: { bookId: 'wu-act', status: 'currently-reading' }
+      }
+    ];
+    const nightTs31 = (iso) => Math.floor(new Date(`${iso}T22:30:00`).getTime() / 1000);
+    const unitWrapHist31 = {
+      version: 3,
+      books: {
+        '/Read/Finished-1.epub': {
+          sessions: [
+            { sessionId: 'wu-s1', recordType: 'reading_session', date: '2026-11-10', endTime: nightTs31('2026-11-10'), startPercent: 0, endPercent: 50, durationSeconds: 2400 },
+            { sessionId: 'wu-s2', recordType: 'reading_session', date: '2026-11-12', endTime: nightTs31('2026-11-12'), startPercent: 50, endPercent: 100, durationSeconds: 3600 }
+          ]
+        },
+        '/Books/Active-Nov.epub': {
+          sessions: [
+            { sessionId: 'wu-a1', recordType: 'reading_session', date: '2026-11-11', endTime: nightTs31('2026-11-11'), startPercent: 0, endPercent: 50, durationSeconds: 1800 }
+          ]
+        }
+      }
+    };
+    const unitStatsYear31 = sg.computeReadingStats(unitWrapRows31, unitWrapHist31, { year: '2026', todayIso: '2026-12-12' });
+    const yearCard31 = sg.buildWrapUpCardData(unitStatsYear31, unitWrapRows31, unitWrapHist31, {
+      scope: 'year',
+      barTheme: 'ocean',
+      yearlyGoals: { 2026: 20 },
+      formatDuration: sg.formatDuration,
+      todayIso: '2026-12-12'
+    });
+    assert.equal(yearCard31.periodKey, '2026');
+    assert.equal(yearCard31.periodTitle, '2026 Reading Wrap-Up');
+    assert.equal(yearCard31.booksFinished, 10);
+    assert.equal(yearCard31.totalFinishedBooks, 10);
+    assert.equal(yearCard31.books.length, 10, 'Case 31: Wrap-up card must include all finished books by default');
+    assert.equal(yearCard31.extraBooksCount, 0);
+    assert.equal(yearCard31.barTheme, 'ocean');
+    assert.ok(yearCard31.goalBar && yearCard31.goalBar.pct === 50, 'Case 31: Expected 10/20 = 50% yearly goal bar');
+    assert.ok(yearCard31.books[0].spineStyle && yearCard31.books[0].spineStyle.bg, 'Case 31: Each book must include clothbound spineStyle fallback');
+    assert.equal(yearCard31.cardStyle, 'gallery', 'Case 31: Default wrap-up card style must be gallery');
+    assert.ok(Array.isArray(yearCard31.cadence?.values) && yearCard31.cadence.values.length === 12, 'Case 31: Yearly cadence must have 12 monthly bars');
+    assert.ok(yearCard31.cadence.maxVal > 0 && yearCard31.cadence.values[10] > 0, 'Case 31: Yearly cadence must populate November bar from stats.months');
+    assert.ok(yearCard31.todSummary && yearCard31.todSummary.persona === 'Night Owl' && yearCard31.todSummary.pct > 0, 'Case 31: Yearly card must compute Night Owl todSummary');
+    assert.ok(Array.isArray(yearCard31.dowSeconds) && yearCard31.dowSeconds.length === 7, 'Case 31: dowSeconds must have 7 Mon-Sun buckets');
+    assert.ok(yearCard31.avgPagesPerBook > 0, 'Case 31: Expected positive avgPagesPerBook');
+
+    const top8Card31 = sg.buildWrapUpCardData(unitStatsYear31, unitWrapRows31, unitWrapHist31, {
+      scope: 'year',
+      maxBooks: 8,
+      formatDuration: sg.formatDuration,
+      todayIso: '2026-12-12'
+    });
+    assert.equal(top8Card31.books.length, 8, 'Case 31: maxBooks: 8 must slice featured books to 8');
+    assert.equal(top8Card31.extraBooksCount, 2, 'Case 31: Remaining finished books must count toward extraBooksCount');
+    assert.equal(top8Card31.totalFinishedBooks, 10);
+
+    const monthCard31 = sg.buildWrapUpCardData(unitStatsYear31, unitWrapRows31, unitWrapHist31, {
+      scope: '2026-11',
+      barTheme: 'sakura',
+      formatDuration: sg.formatDuration,
+      todayIso: '2026-12-12'
+    });
+    assert.equal(monthCard31.periodKey, '2026-11');
+    assert.equal(monthCard31.periodTitle, 'November 2026 Wrap-Up');
+    assert.equal(monthCard31.booksFinished, 3);
+    assert.equal(monthCard31.pagesRead, 980, 'Case 31: Monthly pagesRead must combine finished books (780p) + active book sessions (200p) without double-counting');
+    assert.equal(monthCard31.fourthKpiLabel, 'Active Days');
+    assert.equal(monthCard31.streakLabel, '3 / 30d');
+    assert.equal(monthCard31.barTheme, 'sakura');
+    assert.equal(monthCard31.cadence?.kind, 'month', 'Case 31: Monthly cadence kind must be month');
+    assert.equal(monthCard31.cadence?.values.length, 30, 'Case 31: November 2026 cadence must have 30 daily bars');
+    assert.ok(monthCard31.cadence.maxVal > 0, 'Case 31: Monthly cadence must have non-zero bars');
+    assert.ok(monthCard31.todSummary && monthCard31.todSummary.persona === 'Night Owl', 'Case 31: Monthly card must compute Night Owl todSummary');
+
+    const statsYearTab31 = statsBody24.querySelectorAll('button[data-stats-year]').find((b) => b.getAttribute('data-stats-year') === '2026');
+    if (statsYearTab31) await statsYearTab31.trigger('click');
+    const shareCardBtn31 = statsBody24.querySelector('button[data-stats-share-card]');
+    const wrapScopeSel31 = statsBody24.querySelector('#sg-wrapup-scope');
+    const wrapModal31 = mockContainer.querySelector('#sg-wrapup-modal');
+    const wrapImg31 = mockContainer.querySelector('#sg-wrapup-img');
+    const wrapSaveBtn31 = mockContainer.querySelector('#sg-wrapup-save');
+    const wrapTabs31 = mockContainer.querySelector('#sg-wrapup-mode-tabs');
+    const wrapStyleTabs31 = mockContainer.querySelector('#sg-wrapup-style-tabs');
+    assert.ok(shareCardBtn31 && wrapScopeSel31 && wrapModal31 && wrapImg31 && wrapSaveBtn31 && wrapTabs31 && wrapStyleTabs31, 'Case 31: Expected Share Card button, scope select, and preview modal elements');
+    const styleBtns31 = wrapStyleTabs31.querySelectorAll('button[data-wrapup-style]').map((b) => b.getAttribute('data-wrapup-style'));
+    assert.deepEqual(styleBtns31, ['gallery', 'eink', 'shelf', 'obsidian'], 'Case 31: Expected 4 minimalist wrap-up style tabs');
+    const wrapOpts31 = wrapScopeSel31.querySelectorAll('option').map((o) => o.getAttribute('value'));
+    assert.ok(wrapOpts31.includes('year') && wrapOpts31.some((v) => /^\d{4}-\d{2}$/.test(v)), 'Case 31: Scope selector must offer Year and active YYYY-MM month(s)');
+
+    fetchToSdCalls.length = 0;
+    uiSandbox.__SG_LAST_DOWNLOAD = null;
+    uiSandbox.__SG_LAST_WRAPUP_PREVIEW = null;
+    await statsBody24.trigger('click', { target: shareCardBtn31 });
+    await waitForLong(
+      () => !wrapEl.classList.contains('sg-busy') && uiSandbox.__SG_LAST_WRAPUP_PREVIEW && wrapModal31.classList.contains('show'),
+      'Case 31: Clicking Share Card must open preview modal first'
+    );
+    assert.equal(uiSandbox.__SG_LAST_DOWNLOAD, null, 'Case 31: Share Card must preview before saving PNG');
+    assert.ok(String(wrapImg31.getAttribute('src') || wrapImg31.src || '').startsWith('blob:'), 'Case 31: Preview img must use rendered PNG blob URL');
+    assert.equal(uiSandbox.__SG_LAST_WRAPUP_PREVIEW.filename, 'storygraph-wrapup-2026.png');
+    assert.equal(uiSandbox.__SG_LAST_WRAPUP_PREVIEW.style, 'gallery', 'Case 31: Initial preview must use gallery style');
+    assert.equal(uiSandbox.__SG_LAST_WRAPUP_PREVIEW.usedClothboundFallback, false, 'Case 31: Proxied covers must render without tainting canvas');
+    assert.ok(uiSandbox.__SG_LAST_WRAPUP_PREVIEW.coversLoaded >= 1, 'Case 31: Expected at least 1 real proxied cover loaded');
+    const cdnFetchCount1 = fetchToSdCalls.filter((c) => String(c.url || '').includes('cdn.thestorygraph.com') && String(c.dest || '').endsWith('/tmp-cover.bin')).length;
+    assert.ok(cdnFetchCount1 >= 1, 'Case 31: Expected cover image fetch via api.fetchToSd -> tmp-cover.bin');
+
+    await wrapSaveBtn31.trigger('click');
+    assert.ok(uiSandbox.__SG_LAST_DOWNLOAD && uiSandbox.__SG_LAST_DOWNLOAD.filename === 'storygraph-wrapup-2026.png', 'Case 31: Clicking Save PNG must trigger download');
+    assert.equal(wrapModal31.classList.contains('show'), false, 'Case 31: Saving PNG must close preview modal');
+
+    // Mode toggle (Top 8) + tainted-canvas fallback + cover cache reuse
+    const top8Tab31 = wrapTabs31.querySelector('button[data-wrapup-max="8"]');
+    assert.ok(top8Tab31, 'Case 31: Expected Top 8 toggle button in preview modal');
+    uiSandbox.__SG_LAST_WRAPUP_PREVIEW = null;
+    uiSandbox.__SG_MOCK_TAINT_ONCE = true;
+    await wrapTabs31.trigger('click', { target: top8Tab31 });
+    await waitForLong(
+      () => !wrapEl.classList.contains('sg-busy') && uiSandbox.__SG_LAST_WRAPUP_PREVIEW && uiSandbox.__SG_LAST_WRAPUP_PREVIEW.maxBooks === '8',
+      'Case 31: Toggling Top 8 must re-render preview with maxBooks=8'
+    );
+    assert.equal(uiSandbox.__SG_LAST_WRAPUP_PREVIEW.usedClothboundFallback, true, 'Case 31: Tainted canvas must recover cleanly via clothbound fallback');
+    const cdnFetchCount2 = fetchToSdCalls.filter((c) => String(c.url || '').includes('cdn.thestorygraph.com') && String(c.dest || '').endsWith('/tmp-cover.bin')).length;
+    assert.equal(cdnFetchCount2, cdnFetchCount1, 'Case 31: Repeat preview/toggle must reuse wrapUpCoverCache without re-fetching CDN covers');
+
+    for (const nextStyle31 of ['eink', 'shelf', 'obsidian']) {
+      const sBtn31 = wrapStyleTabs31.querySelector(`button[data-wrapup-style="${nextStyle31}"]`);
+      assert.ok(sBtn31, `Case 31: Expected ${nextStyle31} style button`);
+      uiSandbox.__SG_LAST_WRAPUP_PREVIEW = null;
+      await wrapStyleTabs31.trigger('click', { target: sBtn31 });
+      await waitForLong(
+        () => !wrapEl.classList.contains('sg-busy') && uiSandbox.__SG_LAST_WRAPUP_PREVIEW && uiSandbox.__SG_LAST_WRAPUP_PREVIEW.style === nextStyle31,
+        `Case 31: Switching to ${nextStyle31} style must re-render preview`
+      );
+      assert.equal(store.get('sgSync.wrapUpStyle'), nextStyle31, `Case 31: Must persist selected style ${nextStyle31}`);
+    }
+    const cdnFetchCount3 = fetchToSdCalls.filter((c) => String(c.url || '').includes('cdn.thestorygraph.com') && String(c.dest || '').endsWith('/tmp-cover.bin')).length;
+    assert.equal(cdnFetchCount3, cdnFetchCount1, 'Case 31: Switching styles must reuse wrapUpCoverCache with 0 extra fetches');
+
+    const activeMonthVal31 = wrapOpts31.find((v) => /^\d{4}-\d{2}$/.test(v));
+    wrapScopeSel31.value = activeMonthVal31;
+    uiSandbox.__SG_LAST_DOWNLOAD = null;
+    uiSandbox.__SG_LAST_WRAPUP_PREVIEW = null;
+    await statsBody24.trigger('click', { target: shareCardBtn31 });
+    await waitForLong(
+      () => !wrapEl.classList.contains('sg-busy') && uiSandbox.__SG_LAST_WRAPUP_PREVIEW && uiSandbox.__SG_LAST_WRAPUP_PREVIEW.filename === `storygraph-wrapup-${activeMonthVal31}.png`,
+      'Case 31: Monthly scope must preview storygraph-wrapup-YYYY-MM.png'
+    );
+    await wrapSaveBtn31.trigger('click');
+    assert.equal(uiSandbox.__SG_LAST_DOWNLOAD.filename, `storygraph-wrapup-${activeMonthVal31}.png`);
+
+    // Case 32: Feature 3 — "Pick My Next Read" TBR Spinner & Fetch To-Read Shelf Visibility
+    const unitTbr32 = [
+      { key: 't-short', sdPath: '/TBR/Short.epub', title: 'Short Story', pageCount: 180, mapping: { bookId: 'b-short', status: 'to-read', pageCount: 180 } },
+      { key: 't-med', sdPath: '/TBR/Med.epub', title: 'Medium Novel', pageCount: 320, mapping: { bookId: 'b-med', status: 'to-read', pageCount: 320 } },
+      { key: 't-long', sdPath: '/TBR/Long.epub', title: 'Long Epic', pageCount: 540, mapping: { bookId: 'b-long', status: 'to-read', pageCount: 540 } },
+      { key: 't-unk', sdPath: '/TBR/Unk.epub', title: 'Unknown Length', pageCount: 0, mapping: { bookId: 'b-unk', status: 'to-read' } },
+      { key: 'r-cur', sdPath: '/Books/Reading.epub', title: 'Currently Reading', pageCount: 200, mapping: { bookId: 'b-cur', status: 'currently-reading', pageCount: 200 } }
+    ];
+    const anyRes32 = sg.pickRandomTbrBook(unitTbr32, { lengthBucket: 'any', rng: () => 0 });
+    assert.equal(anyRes32.totalTbr, 4, 'Case 32: Must exclude currently-reading book from TBR pool');
+    assert.equal(anyRes32.matchedCount, 4);
+    assert.equal(sg.pickRandomTbrBook(unitTbr32, { lengthBucket: 'short', rng: () => 0 }).pick.key, 't-short');
+    assert.equal(sg.pickRandomTbrBook(unitTbr32, { lengthBucket: 'medium', rng: () => 0 }).pick.key, 't-med');
+    assert.equal(sg.pickRandomTbrBook(unitTbr32, { lengthBucket: 'long', rng: () => 0 }).pick.key, 't-long');
+    const twoTbr32 = unitTbr32.slice(0, 2);
+    assert.equal(
+      sg.pickRandomTbrBook(twoTbr32, { lengthBucket: 'any', excludeKey: 't-short', rng: () => 0 }).pick.key,
+      't-med',
+      'Case 32: Spin Again must exclude previous pick when >= 2 candidates match'
+    );
+    assert.equal(
+      sg.pickRandomTbrBook([{ key: 't-short', sdPath: '/TBR/Short.epub', mapping: { status: 'to-read', pageCount: 180 } }], { lengthBucket: 'long' }).pick,
+      null,
+      'Case 32: Empty bucket must return null pick'
+    );
+
+    // UI test: Pick Next Read over linked To Be Read books (with distinct lengths)
+    const mapBefore32 = JSON.parse(virtualFiles.get('storygraph-map.json').toString('utf8'));
+    mapBefore32.books[trPath1].status = 'to-read';
+    mapBefore32.books[trPath1].pageCount = 190;
+    mapBefore32.books[trPath2].status = 'to-read';
+    mapBefore32.books[trPath2].pageCount = 520;
+    virtualFiles.set('storygraph-map.json', Buffer.from(JSON.stringify(mapBefore32, null, 2), 'utf8'));
+    await refreshBtn.trigger('click');
+
+    await tabsEl.trigger('click', { target: getTab('to-read') });
+    const openPickerBtn32 = booksListEl.querySelector('button[data-tbr-act="open"]');
+    assert.ok(openPickerBtn32, 'Case 32: Expected Pick Next Read button in To Be Read tab');
+    await booksListEl.trigger('click', { target: openPickerBtn32 });
+    await waitForLong(
+      () => Boolean(booksListEl.querySelector('#sg-tbr-picker')?.querySelector('.sg-tbr-card')),
+      'Case 32: TBR picker roll must settle on a picked book'
+    );
+
+    const pickerEl32 = () => booksListEl.querySelector('#sg-tbr-picker');
+    const longBucketBtn32 = pickerEl32()?.querySelector('button[data-tbr-bucket="long"]');
+    assert.ok(longBucketBtn32, 'Case 32: Expected Long 450+p bucket filter');
+    await booksListEl.trigger('click', { target: longBucketBtn32 });
+    const longStartBtn32 = pickerEl32()?.querySelector('button[data-act="resume-reading"]');
+    assert.ok(longStartBtn32 && longStartBtn32.getAttribute('data-key') === trPath2, 'Case 32: Long filter must select 520p book');
+
+    const anyBucketBtn32 = pickerEl32()?.querySelector('button[data-tbr-bucket="any"]');
+    await booksListEl.trigger('click', { target: anyBucketBtn32 });
+    const firstPickedKey32 = pickerEl32()?.querySelector('button[data-act="resume-reading"]')?.getAttribute('data-key');
+    const spinAgainBtn32 = pickerEl32()?.querySelector('button[data-tbr-act="spin"]');
+    assert.ok(spinAgainBtn32 && firstPickedKey32, 'Case 32: Expected Spin Again button');
+    await booksListEl.trigger('click', { target: spinAgainBtn32 });
+    await waitForLong(
+      () => {
+        const b = pickerEl32()?.querySelector('button[data-act="resume-reading"]');
+        return Boolean(b && b.getAttribute('data-key') !== firstPickedKey32);
+      },
+      'Case 32: Spin Again must pick the other TBR book when >= 2 match'
+    );
+
+    const pickedStartBtn32 = pickerEl32()?.querySelector('button[data-act="resume-reading"]');
+    const pickedKey32 = pickedStartBtn32.getAttribute('data-key');
+    confirmResult = true;
+    await booksListEl.trigger('click', { target: pickedStartBtn32 });
+    await waitForLong(
+      () => !wrapEl.classList.contains('sg-busy') && booksListEl.querySelector('#sg-tbr-picker') === null,
+      'Case 32: Start Reading from picker must update status and close picker'
+    );
+    const mapAfterStart32 = JSON.parse(virtualFiles.get('storygraph-map.json').toString('utf8'));
+    assert.equal(mapAfterStart32.books[pickedKey32].status, 'currently-reading', 'Case 32: Picked book must move to currently-reading');
+    await syncDismissBtn.trigger('click');
+
+    // Fetch To-Read visibility when 0 linked SD books are on To Be Read
+    const mapNoTbr32 = JSON.parse(virtualFiles.get('storygraph-map.json').toString('utf8'));
+    for (const [k, v] of Object.entries(mapNoTbr32.books || {})) {
+      if (v && v.status === 'to-read') delete mapNoTbr32.books[k];
+    }
+    virtualFiles.set('storygraph-map.json', Buffer.from(JSON.stringify(mapNoTbr32, null, 2), 'utf8'));
+    await tabsEl.trigger('click', { target: getTab('all') });
+    await refreshBtn.trigger('click');
+    await fetchToReadBtn26.trigger('click');
+    await waitForLong(
+      () => !wrapEl.classList.contains('sg-busy') && Boolean(booksListEl.querySelector('.sg-tbr-remote')),
+      'Case 32: Fetch To-Read with 0 linked TBR books must display fetched StoryGraph shelf'
+    );
+    assert.ok(
+      booksListEl.textContent.includes('The Silent Patient') && booksListEl.textContent.includes('Project Hail Mary'),
+      'Case 32: Fetched StoryGraph To-Read books must be visible immediately after Fetch To-Read'
+    );
+    const remotePickBtn32 = booksListEl.querySelector('button[data-tbr-act="open"]');
+    assert.ok(remotePickBtn32, 'Case 32: Expected Pick Next Read button for fetched StoryGraph TBR');
+    await booksListEl.trigger('click', { target: remotePickBtn32 });
+    await waitForLong(
+      () => Boolean(pickerEl32()?.querySelector('.sg-tbr-card')),
+      'Case 32: TBR picker must also work on fetched remote StoryGraph books'
+    );
+    const remoteLink32 = pickerEl32()?.querySelector('a');
+    assert.ok(remoteLink32 && String(remoteLink32.getAttribute('href') || '').includes('/books/book-toread-'), 'Case 32: Remote TBR pick must link to StoryGraph book page');
   } finally {
     await new Promise((resolve) => server.close(resolve));
   }

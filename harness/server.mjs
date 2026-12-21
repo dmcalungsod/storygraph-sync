@@ -639,6 +639,16 @@ export function createMockServer({ live = false } = {}) {
         res.end(JSON.stringify({ status: 403, bytes: cfBuf.length, complete: true, total: cfBuf.length }));
         return;
       }
+      if (String(reqJson.url || '').includes('cdn.thestorygraph.com')) {
+        const pngBuf = Buffer.from(
+          'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2dIAAAAASUVORK5CYII=',
+          'base64'
+        );
+        virtualFiles.set(rel, pngBuf);
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ status: 200, bytes: pngBuf.length, complete: true, total: pngBuf.length }));
+        return;
+      }
       const html = buildMockStoryGraphHtml(reqJson.url, validCsrf, sgState);
       const buf = Buffer.from(html, 'utf8');
       virtualFiles.set(rel, buf);
@@ -830,12 +840,14 @@ export function createMockServer({ live = false } = {}) {
           } else if (b.pages > 0) {
             pgs = Math.round((val / 100) * b.pages);
           }
+          const prevPgs = b.lastReachedPages || 0;
+          const delta = b.statusLabel === 'read' ? pgs : Math.max(0, pgs - prevPgs);
           if (pct > (b.lastReachedPercent || 0)) b.lastReachedPercent = pct;
           if (pgs > (b.lastReachedPages || 0)) b.lastReachedPages = pgs;
           b.journalEntries = b.journalEntries || [];
           b._nextJournalSeq = (b._nextJournalSeq || b.journalEntries.length) + 1;
           const entryId = `je-post-${bid}-${b._nextJournalSeq}`;
-          b.journalEntries.push({ entryId, date, percent: pct, pages: pgs, pagesDelta: pgs, totalPages: b.pages || 0, note });
+          b.journalEntries.push({ entryId, date, percent: pct, pages: pgs, pagesDelta: delta, totalPages: b.pages || 0, note });
         }
         sgState.posts.push({
           path: '/update-progress-with-note',

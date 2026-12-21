@@ -1,5 +1,5 @@
-// StoryGraph Sync — CrossPoint / CrossInk Browser Plugin (v1.1.0)
-// Subscribes to reader.exit / reader.session via device.json -> events.jsonl,
+// StoryGraph Sync — CrossPoint / CrossInk Browser Plugin (v1.2.0)
+// Subscribes to reader.session via device.json -> events.jsonl (with backward-compatible reader.exit support),
 // fetches StoryGraph HTML via api.fetchToSd(), and submits form updates via api.relay().
 (function () {
   'use strict';
@@ -7,17 +7,23 @@
   const LS_COOKIE_KEY = 'sgSync.cookieHeader';
   const LS_UA_KEY = 'sgSync.userAgent';
   const LS_AUTO_COMPACT_KEY = 'sgSync.autoCompact';
-  const LS_OVERWRITE_LOWER_KEY = 'sgSync.overwriteLower';
   const LS_JOURNAL_NOTES_KEY = 'sgSync.journalNotes';
   const LS_DEVICE_LABEL_KEY = 'sgSync.deviceLabel';
   const LS_VIEW_MODE_KEY = 'sgSync.viewMode';
   const LS_SORT_KEY = 'sgSync.bookSort';
+  const LS_SHELF_THEME_KEY = 'sgSync.shelfTheme';
+  const LS_BAR_THEME_KEY = 'sgSync.barTheme';
+  const LS_WRAPUP_STYLE_KEY = 'sgSync.wrapUpStyle';
   const VALID_SORTS = ['smart', 'recent', 'progress', 'title', 'pages-desc', 'pages-asc', 'author'];
+  const VALID_SHELF_THEMES = ['oak', 'walnut', 'slate'];
+  const VALID_BAR_THEMES = ['emerald', 'amber', 'ocean', 'sakura'];
+  const VALID_WRAPUP_STYLES = ['gallery', 'eink', 'shelf', 'obsidian'];
   const MAP_FILE = 'storygraph-map.json';
   const HISTORY_FILE = 'reading-history.json';
   const EVENTS_FILE = 'events.jsonl';
   const BACKFILL_FILE = 'backfill.json';
   const FETCH_TMP_FILE = 'tmp-fetch.html';
+  const COVER_TMP_FILE = 'tmp-cover.bin';
   const enc = encodeURIComponent;
 
   async function loadCoreModule(api) {
@@ -128,10 +134,21 @@
       mergeArchivedHistoryData,
       PLUGIN_CSS,
       renderCaseDecorHtml,
+      renderPluginShellHtml,
+      renderReadBookcaseHtml,
+      renderSdBrowserHtml,
+      renderIgnoredBooksHtml,
+      filterAndGroupClippings,
+      buildClippingsMarkdown,
+      renderQuotesBrowserHtml,
       renderReadingStatsHtml,
       resolveBookPageCount,
       computeBookPageThickness,
       computeBookSpineStyle,
+      pickRandomTbrBook,
+      renderTbrPickerHtml,
+      renderFetchedToReadPanelHtml,
+      buildWrapUpCardData,
       localIsoDateFromTs,
       parseStoryGraphJournalPage,
       buildJournalEntryUpdateBody,
@@ -155,6 +172,7 @@
       updateHistorySessionLedger,
       markHistoryDaySynced,
       collectClaimedJournalEntryIds,
+      requeueHistoryForEditionSwitch,
       getSdFolderStatusHint,
       parseMyClippings,
       matchClippingsForBook,
@@ -193,7 +211,6 @@
     let cookieMap = loadCookieMap();
     let userAgent = lsGet(LS_UA_KEY, typeof navigator !== 'undefined' ? navigator.userAgent : '');
     let autoCompact = lsGet(LS_AUTO_COMPACT_KEY, '1') !== '0';
-    let overwriteLowerInBatch = lsGet(LS_OVERWRITE_LOWER_KEY, '0') === '1';
     let includeJournalNotes = lsGet(LS_JOURNAL_NOTES_KEY, '1') !== '0';
     let deviceLabel = lsGet(LS_DEVICE_LABEL_KEY, DEFAULT_DEVICE_LABEL);
     let bookViewMode = lsGet(LS_VIEW_MODE_KEY, 'shelf') === 'list' ? 'list' : 'shelf';
@@ -239,6 +256,12 @@
     let bookSearchQuery = '';
     const initSort = lsGet(LS_SORT_KEY, 'smart');
     let bookSort = VALID_SORTS.includes(initSort) ? initSort : 'smart';
+    const initShelfTheme = lsGet(LS_SHELF_THEME_KEY, 'oak');
+    let shelfTheme = VALID_SHELF_THEMES.includes(initShelfTheme) ? initShelfTheme : 'oak';
+    const initBarTheme = lsGet(LS_BAR_THEME_KEY, 'emerald');
+    let barTheme = VALID_BAR_THEMES.includes(initBarTheme) ? initBarTheme : 'emerald';
+    const initWrapStyle = lsGet(LS_WRAPUP_STYLE_KEY, 'gallery');
+    let wrapUpStyle = VALID_WRAPUP_STYLES.includes(initWrapStyle) ? initWrapStyle : 'gallery';
     const READ_SPINES_PER_SHELF = 8;
     const READ_BOOKCASE_PAGE_SIZE = 48;
     let selectedSpineKey = null;
@@ -246,6 +269,20 @@
     let readBookcaseYear = 'all';
     let statsSelectedYear = '';
     let yearlyGoals = {};
+    const wrapUpCoverCache = new Map();
+    const wrapUpPreviewState = {
+      scope: 'year',
+      maxBooks: 'all',
+      style: wrapUpStyle,
+      filename: '',
+      blob: null,
+      previewUrl: '',
+      cardData: null,
+      usedClothboundFallback: false,
+      coversLoaded: 0,
+      width: 1080,
+      height: 1350
+    };
     let storygraphProfileUrl = '';
     let storygraphGoals = {};
     let mapBytes = 0;
@@ -265,7 +302,23 @@
     let clippingsError = '';
     let activeQuotesKey = null;
     const quoteTargetSidByKey = Object.create(null);
+    const QUOTES_PAGE_SIZE = 40;
+    let quotesLoading = false;
+    let quotesSearchQuery = '';
+    let quotesBookFilter = '';
+    let quotesTypeFilter = 'all';
+    let quotesVisibleLimit = QUOTES_PAGE_SIZE;
     let prefsSaveTimer = null;
+    let tbrPickerState = {
+      open: false,
+      bucket: 'any',
+      pick: null,
+      matchedCount: 0,
+      totalTbr: 0,
+      rolling: false,
+      rollingTitle: ''
+    };
+    let tbrRollTimer = null;
     const $ = (sel) => container.querySelector(sel);
     const errMsg = (err) => String(err && err.message ? err.message : err);
     const sgBtn = (cls, attrs, label) =>
@@ -286,10 +339,6 @@
         autoCompact = p.autoCompact;
         lsSet(LS_AUTO_COMPACT_KEY, autoCompact ? '1' : '0');
       }
-      if (typeof p.overwriteLowerInBatch === 'boolean') {
-        overwriteLowerInBatch = p.overwriteLowerInBatch;
-        lsSet(LS_OVERWRITE_LOWER_KEY, overwriteLowerInBatch ? '1' : '0');
-      }
       if (p.viewMode === 'shelf' || p.viewMode === 'list') {
         bookViewMode = p.viewMode;
         lsSet(LS_VIEW_MODE_KEY, bookViewMode);
@@ -297,6 +346,14 @@
       if (typeof p.bookSort === 'string' && VALID_SORTS.includes(p.bookSort)) {
         bookSort = p.bookSort;
         lsSet(LS_SORT_KEY, bookSort);
+      }
+      if (typeof p.shelfTheme === 'string' && VALID_SHELF_THEMES.includes(p.shelfTheme)) {
+        shelfTheme = p.shelfTheme;
+        lsSet(LS_SHELF_THEME_KEY, shelfTheme);
+      }
+      if (typeof p.barTheme === 'string' && VALID_BAR_THEMES.includes(p.barTheme)) {
+        barTheme = p.barTheme;
+        lsSet(LS_BAR_THEME_KEY, barTheme);
       }
       if (p.yearlyGoals && typeof p.yearlyGoals === 'object' && !Array.isArray(p.yearlyGoals)) {
         const cleaned = {};
@@ -357,9 +414,10 @@
         deviceLabel: (deviceLabel || DEFAULT_DEVICE_LABEL).trim() || DEFAULT_DEVICE_LABEL,
         includeJournalNotes: Boolean(includeJournalNotes),
         autoCompact: Boolean(autoCompact),
-        overwriteLowerInBatch: Boolean(overwriteLowerInBatch),
         viewMode: bookViewMode === 'list' ? 'list' : 'shelf',
         bookSort: VALID_SORTS.includes(bookSort) ? bookSort : 'smart',
+        shelfTheme: VALID_SHELF_THEMES.includes(shelfTheme) ? shelfTheme : 'oak',
+        barTheme: VALID_BAR_THEMES.includes(barTheme) ? barTheme : 'emerald',
         ...(storygraphProfileUrl ? { profileUrl: storygraphProfileUrl } : {}),
         ...(Object.keys(cleanedGoals).length > 0 ? { yearlyGoals: cleanedGoals } : {}),
         ...(Object.keys(cleanedSgGoals).length > 0 ? { storygraphGoals: cleanedSgGoals } : {})
@@ -490,6 +548,11 @@
 
     function applySyncFillWidth(fill, pct, instant) {
       if (!fill || !fill.style) return;
+      const n = Number(pct) || 0;
+      if (fill.classList) {
+        fill.classList.toggle('sg-bar-empty', n <= 0);
+        fill.classList.toggle('sg-bar-full', n >= 100);
+      }
       if (instant && fill.classList) {
         fill.classList.add('sg-no-anim');
         fill.style.width = `${pct}%`;
@@ -1439,9 +1502,11 @@
           return false;
         });
 
-        if (unclaimedMatches.length === 1) {
-          const matched = unclaimedMatches[0];
-          const claimKey = matched.entryId || `${matched.date}#0`;
+        if (unclaimedMatches.length >= 1) {
+          const noteMatches = note ? unclaimedMatches.filter((e) => e.note && e.note === note) : [];
+          const matched = noteMatches.length >= 1 ? noteMatches[0] : unclaimedMatches[0];
+          const matchedIdx = (journalParsed.entries || []).indexOf(matched);
+          const claimKey = matched.entryId || `${matched.date}#${matchedIdx >= 0 ? matchedIdx : 0}`;
           claimedEntryIds.add(claimKey);
           if (
             updateHistorySessionLedger(historyData, row, session.sessionId, {
@@ -1590,7 +1655,7 @@
         mapping.status === 'read' ||
         unsynced.some((d) => d.endPercent !== null && d.endPercent >= 100);
       if (reachesHundred) {
-        if (unsynced.some((d) => d.endPercent !== null && d.endPercent >= 100)) {
+        if (mapping.status === 'read' || unsynced.some((d) => d.endPercent !== null && d.endPercent >= 100)) {
           row.devicePercent = 100;
         }
         await syncBook(row);
@@ -1675,6 +1740,22 @@
           throw err;
         }
       });
+    }
+
+    async function repostBookJournalAction(row) {
+      if (!row.mapping || !row.mapping.bookId) return;
+      const ok = await confirmAction(
+        `Re-queue all sessions for "${row.title}" and post any that are missing from its StoryGraph journal? Entries already there are matched, not duplicated.`
+      );
+      if (!ok) return;
+      await runExclusive('Re-queuing reading sessions...', async () => {
+        const n = requeueHistoryForEditionSwitch(historyData, row);
+        if (n > 0) await saveHistoryData();
+        invalidateBookCleanupCache(row.mapping);
+        await saveMapData();
+      });
+      renderBooks({ anchorKey: row.key });
+      await syncBookJournalAction(row);
     }
 
     async function resolveReconciliation(row, sessionId, markSynced) {
@@ -1826,7 +1907,6 @@
         (deviceLabel !== DEFAULT_DEVICE_LABEL ||
           !includeJournalNotes ||
           !autoCompact ||
-          overwriteLowerInBatch ||
           Boolean(storygraphProfileUrl) ||
           Object.keys(yearlyGoals || {}).length > 0 ||
           Object.keys(storygraphGoals || {}).length > 0)
@@ -2278,6 +2358,63 @@
       });
     }
 
+    async function purgeEditionJournal(oldBookId) {
+      const journalUrl = `${BASE_URL}/journal?book_id=${enc(oldBookId)}`;
+      const parsed = parseStoryGraphJournalPage(await fetchStoryGraphHtml(journalUrl));
+      const csrf = parsed.csrf;
+      const ids = (parsed.entries || []).map((e) => e && e.entryId).filter(Boolean);
+      if (ids.length && !csrf) throw new Error('Could not find fresh CSRF token on journal page.');
+      let deleted = 0;
+      for (const id of ids) {
+        await sleepMs(150);
+        try {
+          await postStoryGraphForm(`${BASE_URL}/journal_entries/${enc(id)}`, buildJournalEntryDeleteBody(csrf), journalUrl, csrf, {
+            accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8'
+          });
+          deleted++;
+        } catch (err) {
+          if (isRelay502Error(err)) deleted++;
+          else throw err;
+        }
+      }
+      return deleted;
+    }
+
+    async function removeOldEditionOnStoryGraph(oldBookId) {
+      const oldBookUrl = `${BASE_URL}/books/${enc(oldBookId)}`;
+      const oldInfo = parseStoryGraphBookPage(await fetchStoryGraphHtml(oldBookUrl), oldBookId);
+      if (oldInfo.status === 'none') {
+        return { removedBook: true, alreadyRemoved: true, deletedJournal: 0 };
+      }
+      if (oldInfo.removeBookAction && oldInfo.csrf) {
+        const action = oldInfo.removeBookAction;
+        const params = new URLSearchParams();
+        if (action.method && action.method !== 'post' && action.method !== 'get') {
+          params.set('_method', action.method);
+        }
+        params.set('authenticity_token', String(oldInfo.csrf));
+        for (const [k, v] of action.fields || []) {
+          params.append(k, v);
+        }
+        try {
+          await postStoryGraphForm(action.url, params.toString(), oldBookUrl, oldInfo.csrf, {
+            accept: TURBO_ACCEPT
+          });
+        } catch (err) {
+          if (!isRelay502Error(err)) throw err;
+        }
+        try {
+          await sleepMs(150);
+          const recheck = parseStoryGraphBookPage(await fetchStoryGraphHtml(oldBookUrl), oldBookId);
+          if (recheck.status === 'none') {
+            return { removedBook: true, deletedJournal: 0 };
+          }
+        } catch (_) {}
+      }
+      const deletedJournal = await purgeEditionJournal(oldBookId);
+      return { removedBook: false, deletedJournal };
+    }
+
     async function linkBook(row, selection) {
       const existingMatch = findMappingForBook(mapData, row);
       const prev = existingMatch ? existingMatch.entry : (mapData.books[row.sdPath] || null);
@@ -2301,6 +2438,7 @@
       }
       const customPgs = mapData.customPages ? Number(mapData.customPages[row.sdPath]) || 0 : 0;
       const useCustomPgs = !selection.pages && customPgs > 0;
+      const editionSwitched = Boolean(prev && prev.bookId && prev.bookId !== selection.bookId);
       mapData.books[row.sdPath] = {
         bookId: selection.bookId,
         title: selection.title || (prev && prev.title) || row.title,
@@ -2311,7 +2449,8 @@
         trackingMode: selection.trackingMode || (prev && prev.trackingMode) || 'percentage',
         pageCount: selection.pages || (useCustomPgs ? customPgs : 0),
         ...(useCustomPgs ? { manualPageCount: true } : {}),
-        status: selection.status || (prev && prev.status) || 'currently-reading',
+        status: selection.status || (editionSwitched ? 'currently-reading' : (prev && prev.status) || 'currently-reading'),
+        ...(editionSwitched || (prev && prev.manualEdition) ? { manualEdition: true } : {}),
         coverUrl: isChanging ? (selection.coverUrl || '') : (selection.coverUrl || (prev && prev.coverUrl) || ''),
         lastSyncedPercent: selection.percent ?? null,
         lastSyncedAt: null
@@ -2320,11 +2459,45 @@
         delete mapData.customPages[row.sdPath];
       }
       unignoreBookInMap(mapData, row);
+      let requeued = 0;
+      if (editionSwitched) {
+        const nm = mapData.books[row.sdPath];
+        nm.lastSyncedPercent = null;
+        nm.lastSyncedStartDate = '';
+        nm.lastSyncedFinishDate = '';
+        invalidateBookCleanupCache(nm);
+        requeued = requeueHistoryForEditionSwitch(historyData, { ...row, mapping: nm });
+      }
       try {
         await saveMapData();
+        if (requeued > 0) await saveHistoryData();
       } catch (err) {
         setSyncProgress(35, errMsg(err), 'err', isChanging ? 'Switch failed' : 'Link failed');
         throw err;
+      }
+      let purgeNote = '';
+      if (editionSwitched) {
+        hideSyncProgress();
+        const wipe = await confirmAction(
+          `Also remove the OLD edition (${prev.bookId}) from StoryGraph (shelf status + journal entries)? Sessions will be re-posted to the new edition on the next Sync.`
+        );
+        if (wipe) {
+          try {
+            const res = await runExclusive('Removing old edition from StoryGraph...', async () => {
+              setSyncProgress(45, 'Removing old edition from StoryGraph...', 'active', 'Removing old edition');
+              return await removeOldEditionOnStoryGraph(prev.bookId);
+            });
+            purgeNote = res.alreadyRemoved
+              ? ' Old edition was not on StoryGraph.'
+              : res.removedBook
+                ? ' Removed old edition from StoryGraph.'
+                : ` Cleared ${res.deletedJournal} old-edition journal entr${res.deletedJournal === 1 ? 'y' : 'ies'} (remove the old edition shelf entry manually on StoryGraph).`;
+          } catch (err) {
+            purgeNote = ` Old-edition cleanup failed (${errMsg(err)}) — remove it manually on StoryGraph.`;
+          }
+        } else {
+          purgeNote = ' Old edition was left untouched on StoryGraph.';
+        }
       }
       stagedBooks.delete(row.sdPath);
       delete searchQueryByKey[row.key];
@@ -2339,7 +2512,10 @@
       renderIgnoredBooks();
       if (isChanging) {
         setSyncProgress(100, `100% — Switched "${row.title}" to edition ${selection.bookId}`, 'done', 'Edition updated');
-        setBanner(`Switched "${row.title}" to edition ${selection.bookId} — click Pull or Sync Now to refresh.`, 'ok');
+        setBanner(
+          `Switched "${row.title}" to edition ${selection.bookId}${requeued ? ` — ${requeued} session(s) re-queued` : ''}. Click Sync Now to post them.${purgeNote}`,
+          'ok'
+        );
       } else {
         setSyncProgress(100, `100% — Linked "${row.title}" to StoryGraph`, 'done', 'Linked');
         setBanner(`Linked "${row.title}" to StoryGraph (${selection.bookId}).`, 'ok');
@@ -2350,7 +2526,7 @@
       const bookUrl = `${BASE_URL}/books/${enc(mapping.bookId)}`;
       const html = await fetchStoryGraphHtml(bookUrl);
       let pageInfo = parseStoryGraphBookPage(html, mapping.bookId);
-      if (pageInfo.status === 'none' && pageInfo.otherEditionId) {
+      if (pageInfo.status === 'none' && pageInfo.otherEditionId && !mapping.manualEdition) {
         const otherHtml = await fetchStoryGraphHtml(`${BASE_URL}/books/${enc(pageInfo.otherEditionId)}`);
         const otherInfo = parseStoryGraphBookPage(otherHtml, pageInfo.otherEditionId);
         if (otherInfo.status !== 'none') {
@@ -2415,14 +2591,17 @@
 
       if (pageInfo.status === 'read') {
         if (row.devicePercent === 100) {
+          const resolvedBookUrl = `${BASE_URL}/books/${enc(pageInfo.bookId)}`;
+          let postedCount = 0;
           if (unsyncedAtStart.length > 0) {
-            let histMarked = false;
-            for (const d of unsyncedAtStart) {
-              if (markHistoryDaySynced(historyData, row, d.date)) histMarked = true;
-            }
-            if (histMarked) {
+            // Verify against the edition's real journal: only mark sessions synced when a matching
+            // entry exists; otherwise post them (surfaces failures if StoryGraph rejects).
+            if (opts.onStage) opts.onStage('posting');
+            const jRes = await syncBookJournalCore(row, pageInfo, resolvedBookUrl, { excludeHundredPercent: true });
+            postedCount = (jRes && jRes.posted) || 0;
+            if (postedCount > 0) {
               try {
-                await saveHistoryData();
+                await cleanBookJournalCore(row);
               } catch (_) {}
             }
           }
@@ -2433,15 +2612,16 @@
           invalidateBookCleanupCache(mapping);
           await saveMapData();
           if (opts.onStage) opts.onStage('syncing-dates');
-          const dateRes = await syncBookDates(row, pageInfo, bookUrl);
+          const dateRes = await syncBookDates(row, pageInfo, resolvedBookUrl);
           if (applyDateSyncToMapping(mapping, dateRes)) {
             await saveMapData();
           }
           renderBooks();
           const dateNote = dateRes.updated ? ' (dates updated)' : '';
+          const journalNote = postedCount > 0 ? ` (${postedCount} session(s) journaled)` : '';
           return {
             outcome: 'synced',
-            summary: `"${row.title}" is already marked Read on StoryGraph${dateNote}.`
+            summary: `"${row.title}" is already marked Read on StoryGraph${journalNote}${dateNote}.`
           };
         }
         if (opts.batchMode || row.devicePercent <= 0) {
@@ -2544,6 +2724,7 @@
         }
       };
 
+      let journalPostedCount = 0;
       if (row.devicePercent === 100 && !hasSub100JournalDays) {
         if (currentStatus !== 'read') {
           await postStatusRead();
@@ -2611,7 +2792,10 @@
             activeBookUrl,
             row.devicePercent === 100 ? { excludeHundredPercent: true } : {}
           );
-          if (jRes.posted > 0) didPriorPost = true;
+          if (jRes.posted > 0) {
+            didPriorPost = true;
+            journalPostedCount += jRes.posted;
+          }
           if (jRes.lastPostedPercent !== null && jRes.lastPostedPercent >= row.devicePercent) {
             progressHandledByJournal = true;
             if (jRes.lastPostedPercent > row.devicePercent) {
@@ -2694,6 +2878,11 @@
       if (applyDateSyncToMapping(mapping, dateRes)) {
         await saveMapData();
       }
+      if (currentStatus === 'read' && journalPostedCount > 0) {
+        try {
+          await cleanBookJournalCore(row);
+        } catch (_) {}
+      }
       renderBooks();
 
       const unitNote = usePages ? ` (${progressValue}/${pageInfo.bookNumOfPages} pp)` : '';
@@ -2768,7 +2957,7 @@
           let failed = 0;
           let cancelled = false;
           let lastError = '';
-          let batchOverwriteDecision = overwriteLowerInBatch ? 'overwrite' : null;
+          let batchOverwriteDecision = null;
 
           const confirmOverwrite = async (detail) => {
             if (batchOverwriteDecision === 'overwrite') return true;
@@ -3158,7 +3347,7 @@
     async function markBookRead(row) {
       const mapping = row.mapping;
       if (!mapping || !mapping.bookId) return;
-      const skipConfirm = overwriteLowerInBatch || /^\/read\//i.test(String(row.sdPath || ''));
+      const skipConfirm = /^\/read\//i.test(String(row.sdPath || ''));
       if (!skipConfirm) {
         const ok = await confirmAction(`Mark "${row.title}" as Read (100%) on StoryGraph?`);
         if (!ok) return;
@@ -3749,6 +3938,998 @@
       }
     }
 
+    function downloadBlobFile(filename, blob, meta) {
+      globalThis.__SG_LAST_DOWNLOAD = Object.assign(
+        { filename, mime: (blob && blob.type) || 'image/png', size: (blob && blob.size) || 0 },
+        meta || {}
+      );
+      if (
+        blob &&
+        typeof URL !== 'undefined' &&
+        typeof URL.createObjectURL === 'function' &&
+        typeof document !== 'undefined' &&
+        document.body &&
+        typeof document.body.appendChild === 'function'
+      ) {
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = filename;
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        setTimeout(() => {
+          try {
+            URL.revokeObjectURL(url);
+          } catch (_) {}
+        }, 1000);
+      }
+    }
+
+    function sniffImageMime(u8) {
+      if (!u8 || u8.length < 12) return '';
+      if (u8[0] === 0xff && u8[1] === 0xd8 && u8[2] === 0xff) return 'image/jpeg';
+      if (u8[0] === 0x89 && u8[1] === 0x50 && u8[2] === 0x4e && u8[3] === 0x47) return 'image/png';
+      if (
+        u8.length >= 12 &&
+        u8[0] === 0x52 && u8[1] === 0x49 && u8[2] === 0x46 && u8[3] === 0x46 &&
+        u8[8] === 0x57 && u8[9] === 0x45 && u8[10] === 0x42 && u8[11] === 0x50
+      ) {
+        return 'image/webp';
+      }
+      if (u8[0] === 0x47 && u8[1] === 0x49 && u8[2] === 0x46 && u8[3] === 0x38) return 'image/gif';
+      return '';
+    }
+
+    async function fetchCoverBlobViaDevice(url) {
+      if (!url || !api || typeof api.fetchToSd !== 'function' || typeof api.pluginFile !== 'function') return null;
+      if (wrapUpCoverCache.has(url)) {
+        return wrapUpCoverCache.get(url);
+      }
+      const dest = pluginPath(PLUGIN_DIR, COVER_TMP_FILE);
+      const headers = { Accept: 'image/jpeg,image/png,image/webp,image/*;q=0.8' };
+      const ua = String(userAgent || '').trim();
+      if (ua) headers['User-Agent'] = ua;
+      let fetchRes;
+      try {
+        fetchRes = await api.fetchToSd(url, dest, headers);
+      } catch (_) {
+        return null;
+      }
+      const st = fetchRes && typeof fetchRes.status === 'number' ? fetchRes.status : null;
+      if (!fetchRes || fetchRes.error || fetchRes.complete === false || (st !== null && (st < 200 || st >= 300))) {
+        return null;
+      }
+      try {
+        const res = await fetch(api.pluginFile(COVER_TMP_FILE), { cache: 'no-store' });
+        if (!res || !res.ok) return null;
+        const buf = await res.arrayBuffer();
+        if (!buf || buf.byteLength < 32) return null;
+        const mime = sniffImageMime(new Uint8Array(buf));
+        if (!mime) return null;
+        const blob = new Blob([buf], { type: mime });
+        if (wrapUpCoverCache.size >= 120) {
+          const oldest = wrapUpCoverCache.keys().next().value;
+          if (oldest !== undefined) wrapUpCoverCache.delete(oldest);
+        }
+        wrapUpCoverCache.set(url, blob);
+        return blob;
+      } catch (_) {
+        return null;
+      }
+    }
+
+    function loadImageFromBlob(blob, timeoutMs = 3500) {
+      if (
+        !blob ||
+        typeof Image === 'undefined' ||
+        typeof URL === 'undefined' ||
+        typeof URL.createObjectURL !== 'function'
+      ) {
+        return Promise.resolve({ img: null, blobUrl: '' });
+      }
+      return new Promise((resolve) => {
+        let done = false;
+        let blobUrl = '';
+        try {
+          blobUrl = URL.createObjectURL(blob);
+        } catch (_) {
+          resolve({ img: null, blobUrl: '' });
+          return;
+        }
+        const img = new Image();
+        const cleanupUrl = () => {
+          if (blobUrl && typeof URL.revokeObjectURL === 'function') {
+            try {
+              URL.revokeObjectURL(blobUrl);
+            } catch (_) {}
+          }
+        };
+        const finish = (okImg) => {
+          if (done) return;
+          done = true;
+          clearTimeout(timer);
+          if (!okImg) {
+            cleanupUrl();
+            resolve({ img: null, blobUrl: '' });
+          } else {
+            resolve({ img: okImg, blobUrl });
+          }
+        };
+        const timer = setTimeout(() => finish(null), timeoutMs);
+        img.onload = () => finish(img.naturalWidth > 0 ? img : null);
+        img.onerror = () => finish(null);
+        img.src = blobUrl;
+      });
+    }
+
+    function loadCanvasImageSafe(url, timeoutMs = 3500) {
+      if (!url || typeof Image === 'undefined') return Promise.resolve(null);
+      return new Promise((resolve) => {
+        let done = false;
+        const img = new Image();
+        const finish = (val) => {
+          if (done) return;
+          done = true;
+          clearTimeout(timer);
+          resolve(val);
+        };
+        const timer = setTimeout(() => finish(null), timeoutMs);
+        try {
+          img.crossOrigin = 'anonymous';
+        } catch (_) {}
+        img.onload = () => finish(img.naturalWidth > 0 ? img : null);
+        img.onerror = () => finish(null);
+        img.src = url;
+      });
+    }
+
+    function rRectPath(ctx, x, y, w, h, r) {
+      const rad = Math.max(0, Math.min(r, w / 2, h / 2));
+      ctx.beginPath();
+      ctx.moveTo(x + rad, y);
+      ctx.lineTo(x + w - rad, y);
+      ctx.quadraticCurveTo(x + w, y, x + w, y + rad);
+      ctx.lineTo(x + w, y + h - rad);
+      ctx.quadraticCurveTo(x + w, y + h, x + w - rad, y + h);
+      ctx.lineTo(x + rad, y + h);
+      ctx.quadraticCurveTo(x, y + h, x, y + h - rad);
+      ctx.lineTo(x, y + rad);
+      ctx.quadraticCurveTo(x, y, x + rad, y);
+      ctx.closePath();
+    }
+
+    function wrapCanvasText(ctx, text, maxWidth, maxLines) {
+      const words = String(text || '').trim().split(/\s+/).filter(Boolean);
+      if (words.length === 0) return [];
+      const lines = [];
+      let cur = words[0];
+      for (let i = 1; i < words.length; i++) {
+        const cand = cur + ' ' + words[i];
+        if (ctx.measureText(cand).width <= maxWidth) {
+          cur = cand;
+        } else {
+          lines.push(cur);
+          cur = words[i];
+          if (lines.length >= maxLines - 1) {
+            for (let j = i + 1; j < words.length; j++) {
+              const nextCand = cur + ' ' + words[j];
+              if (ctx.measureText(nextCand + '…').width <= maxWidth) cur = nextCand;
+              else {
+                cur = cur + '…';
+                break;
+              }
+            }
+            lines.push(cur);
+            return lines;
+          }
+        }
+      }
+      lines.push(cur);
+      return lines.slice(0, maxLines);
+    }
+
+    function renderWrapUpCardToCanvas(canvas, cardData, loadedImgs) {
+      const W = 1080;
+      const padX = 64;
+      const innerW = W - padX * 2;
+      const books = Array.isArray(cardData.books) ? cardData.books : [];
+      const N = books.length;
+      const styleName = VALID_WRAPUP_STYLES.includes(cardData.cardStyle) ? cardData.cardStyle : 'gallery';
+      const th = cardData.theme || {};
+      const rgb = Array.isArray(th.rgb) ? th.rgb : [34, 197, 94];
+      const sans = 'system-ui,-apple-system,Segoe UI,Roboto,sans-serif';
+      const serif = 'Georgia,Times New Roman,serif';
+      const mono = 'ui-monospace,SFMono-Regular,Consolas,monospace';
+      const monthLetters = ['J', 'F', 'M', 'A', 'M', 'J', 'J', 'A', 'S', 'O', 'N', 'D'];
+      const deviceStamp = cardData.deviceLabel ? `Read on ${cardData.deviceLabel}` : 'CrossInk';
+      const kpis = [
+        { val: String(cardData.booksFinished ?? 0), lbl: 'Books' },
+        { val: Number(cardData.pagesRead || 0).toLocaleString(), lbl: 'Pages' },
+        { val: cardData.timeLabel || '0m', lbl: 'Time Read' },
+        { val: cardData.streakLabel || '0d', lbl: cardData.fourthKpiLabel === 'Active Days' ? 'Active Days' : 'Streak' }
+      ];
+      const rhythmLines = [];
+      const line1Parts = [];
+      if (cardData.todSummary) line1Parts.push(`${cardData.todSummary.persona} (${cardData.todSummary.pct}% ${cardData.todSummary.dominant})`);
+      if (cardData.avgPagesPerBook > 0) line1Parts.push(`Avg ${cardData.avgPagesPerBook} pp/book`);
+      if (line1Parts.length > 0) rhythmLines.push(line1Parts.join(' · '));
+      if (cardData.goalBar && cardData.goalBar.label) rhythmLines.push(cardData.goalBar.label);
+      if (cardData.topRecord) rhythmLines.push(cardData.topRecord);
+
+      const computeGridMetrics = (count, topY, bottomReserve, extraPad, rowExtraGap = 0, maxSingleH = 380) => {
+        let cols = 1;
+        let gap = 18;
+        let rowsN = 1;
+        let cardH = maxSingleH;
+        let actualW = Math.round(cardH / 1.48);
+        let H = 1350;
+        if (count > 0) {
+          cols = count <= 3 ? count : count <= 8 ? 4 : count <= 15 ? 5 : count <= 24 ? 6 : count <= 35 ? 7 : 8;
+          gap = cols <= 4 ? 18 : cols <= 6 ? 12 : 10;
+          rowsN = Math.ceil(count / cols);
+          const availH = 1350 - bottomReserve - topY - extraPad;
+          const maxWByCols = Math.floor((innerW - (cols - 1) * gap) / cols);
+          const maxHByWidth = Math.round(maxWByCols * 1.48);
+          const fitH = Math.min(
+            rowsN === 1 ? maxSingleH : Math.floor((availH - (rowsN - 1) * (gap + rowExtraGap)) / rowsN),
+            maxHByWidth
+          );
+          if (fitH < 142) {
+            cardH = Math.min(maxHByWidth, 148);
+            H = Math.max(1350, topY + rowsN * cardH + (rowsN - 1) * (gap + rowExtraGap) + extraPad + bottomReserve);
+          } else {
+            cardH = fitH;
+          }
+          actualW = Math.min(maxWByCols, Math.round(cardH / 1.48));
+        }
+        return { cols, gap, rowsN, cardH, actualW, H, rowGap: gap + rowExtraGap };
+      };
+
+      const drawBookTile = (ctx, bk, img, x, y, w, h, opts = {}) => {
+        const radius = opts.radius ?? 8;
+        if (opts.edgeColor) {
+          const pages = Number(bk && bk.pages) || 0;
+          const edgeW = pages > 0 ? Math.max(4, Math.min(10, Math.round(3 + (Math.min(1000, pages) / 1000) * 7))) : 5;
+          ctx.fillStyle = '#e7e1d4';
+          ctx.fillRect(x + w - 2, y + 3, edgeW, h - 6);
+          ctx.fillStyle = '#cbc3b2';
+          for (let lx = x + w; lx < x + w + edgeW - 2; lx += 3) {
+            ctx.fillRect(lx, y + 4, 1, h - 8);
+          }
+          ctx.strokeStyle = opts.edgeColor;
+          ctx.lineWidth = 1;
+          ctx.strokeRect(x + w - 2, y + 3, edgeW, h - 6);
+        }
+        if (opts.hardShadow) {
+          ctx.fillStyle = opts.hardShadow;
+          ctx.fillRect(x + 5, y + 5, w, h);
+        } else if (opts.softShadow) {
+          ctx.save();
+          ctx.shadowColor = opts.softShadow;
+          ctx.shadowBlur = opts.shadowBlur || 18;
+          ctx.shadowOffsetY = opts.shadowOffsetY || 8;
+          rRectPath(ctx, x, y, w, h, radius);
+          ctx.fillStyle = opts.shadowFill || '#000000';
+          ctx.fill();
+          ctx.restore();
+        }
+        ctx.save();
+        rRectPath(ctx, x, y, w, h, radius);
+        ctx.clip();
+        if (img && img.naturalWidth > 0 && img.naturalHeight > 0) {
+          const sc = Math.max(w / img.naturalWidth, h / img.naturalHeight);
+          const dw = img.naturalWidth * sc;
+          const dh = img.naturalHeight * sc;
+          ctx.drawImage(img, x + (w - dw) / 2, y + (h - dh) / 2, dw, dh);
+        } else {
+          const sp = bk.spineStyle || { bg: '#1e3a5f', accent: '#142843', text: '#f1f5f9', foil: '#e2c275' };
+          const spineBand = w >= 130 ? 14 : 9;
+          const insetX = spineBand + 7;
+          const textMaxW = Math.max(38, w - insetX - 18);
+          const titlePx = w >= 150 ? 17 : w >= 115 ? 13 : 11;
+          const authorPx = w >= 130 ? 13 : 10;
+          ctx.fillStyle = sp.bg;
+          ctx.fillRect(x, y, w, h);
+          ctx.fillStyle = sp.accent;
+          ctx.fillRect(x, y, spineBand, h);
+          ctx.strokeStyle = sp.foil;
+          ctx.lineWidth = 1.25;
+          ctx.strokeRect(x + insetX, y + 10, w - insetX - 8, h - 20);
+          ctx.fillStyle = sp.text;
+          ctx.font = `700 ${titlePx}px ${serif}`;
+          const tLines = wrapCanvasText(ctx, bk.title, textMaxW, 4);
+          let ty = y + 20 + titlePx;
+          for (const line of tLines) {
+            ctx.fillText(line, x + insetX + 7, ty, textMaxW);
+            ty += Math.round(titlePx * 1.24);
+          }
+          if (bk.author && h >= 140) {
+            ctx.fillStyle = sp.foil;
+            ctx.font = `italic ${authorPx}px ${serif}`;
+            const aLines = wrapCanvasText(ctx, bk.author, textMaxW, 2);
+            let ay = y + h - 18 - (aLines.length - 1) * (authorPx + 3);
+            for (const line of aLines) {
+              ctx.fillText(line, x + insetX + 7, ay, textMaxW);
+              ay += authorPx + 3;
+            }
+          }
+        }
+        ctx.restore();
+        if (opts.borderColor) {
+          rRectPath(ctx, x, y, w, h, radius);
+          ctx.strokeStyle = opts.borderColor;
+          ctx.lineWidth = opts.borderWidth || 1.25;
+          ctx.stroke();
+        }
+      };
+
+      const drawStatRibbon = (ctx, x, y, w, pal) => {
+        const colW = w / 4;
+        for (let i = 0; i < 4; i++) {
+          const cx = Math.round(x + i * colW);
+          if (i > 0) {
+            ctx.fillStyle = pal.rule;
+            ctx.fillRect(cx, y + 6, 1, 74);
+          }
+          const tx = i === 0 ? cx : cx + 22;
+          ctx.fillStyle = pal.val;
+          ctx.font = `700 ${i === 3 ? 28 : 38}px ${pal.valFont || sans}`;
+          ctx.fillText(kpis[i].val, tx, y + 44, colW - 28);
+          ctx.fillStyle = pal.lbl;
+          ctx.font = `600 15px ${pal.lblFont || sans}`;
+          ctx.fillText(kpis[i].lbl.toUpperCase(), tx, y + 74, colW - 28);
+        }
+      };
+
+      const drawCadenceBars = (ctx, values, maxVal, x, y, w, h, fillCol, trackCol, labels, labelCol) => {
+        const list = Array.isArray(values) && values.length > 0 ? values : [0];
+        const count = list.length;
+        const barGap = count > 20 ? 3 : 6;
+        const bw = Math.max(3, Math.floor((w - (count - 1) * barGap) / count));
+        const safeMax = maxVal > 0 ? maxVal : 1;
+        for (let i = 0; i < count; i++) {
+          const bx = x + i * (bw + barGap);
+          const v = Math.max(0, Number(list[i]) || 0);
+          const bh = v > 0 ? Math.max(4, Math.round((v / safeMax) * h)) : 3;
+          ctx.fillStyle = v > 0 ? fillCol : trackCol;
+          ctx.fillRect(bx, y + h - bh, bw, bh);
+          if (labels && labels[i]) {
+            ctx.fillStyle = labelCol || fillCol;
+            ctx.font = `600 11px ${mono}`;
+            ctx.textAlign = 'center';
+            ctx.fillText(labels[i], bx + bw / 2, y + h + 15);
+            ctx.textAlign = 'left';
+          }
+        }
+      };
+
+      const drawEmptyBox = (ctx, x, y, w, h, bgCol, borderCol, textCol) => {
+        rRectPath(ctx, x, y, w, h, 10);
+        ctx.fillStyle = bgCol;
+        ctx.fill();
+        ctx.strokeStyle = borderCol;
+        ctx.lineWidth = 1.25;
+        ctx.stroke();
+        ctx.fillStyle = textCol;
+        ctx.font = `500 22px ${sans}`;
+        ctx.textAlign = 'center';
+        ctx.fillText('No finished books recorded in this period yet.', x + w / 2, y + h / 2 + 8);
+        ctx.textAlign = 'left';
+      };
+
+      const drawFooter = (ctx, H, pal) => {
+        const footY = H - 52;
+        ctx.fillStyle = pal.foot;
+        ctx.font = `600 15px ${pal.font || sans}`;
+        ctx.fillText(`StoryGraph Sync · ${deviceStamp}`, padX, footY);
+        if (cardData.generatedDate) {
+          ctx.textAlign = 'right';
+          ctx.fillText(cardData.generatedDate, W - padX, footY);
+          ctx.textAlign = 'left';
+        }
+      };
+
+      const extraRowPad = cardData.extraBooksCount > 0 ? 34 : 0;
+      const cad = cardData.cadence || { kind: 'year', values: new Array(12).fill(0), maxVal: 0 };
+
+      if (styleName === 'gallery') {
+        const m = computeGridMetrics(N, 218, 338, extraRowPad, 0, 380);
+        const H = m.H;
+        canvas.width = W;
+        canvas.height = H;
+        const ctx = canvas.getContext('2d');
+        ctx.fillStyle = '#f7f6f2';
+        ctx.fillRect(0, 0, W, H);
+
+        ctx.fillStyle = '#78716c';
+        ctx.font = `600 15px ${sans}`;
+        ctx.fillText(`CROSSINK · ${deviceStamp.toUpperCase()}`, padX, 88);
+        ctx.fillStyle = '#18181b';
+        ctx.font = `700 46px ${serif}`;
+        ctx.fillText(cardData.periodTitle || 'Reading Wrap-Up', padX, 144);
+        ctx.fillStyle = '#71717a';
+        ctx.font = `500 19px ${sans}`;
+        ctx.fillText(cardData.subtitle || '', padX, 178);
+        ctx.fillStyle = '#e4e2dc';
+        ctx.fillRect(padX, 198, innerW, 1);
+
+        if (N === 0) {
+          drawEmptyBox(ctx, padX, 270, innerW, 200, '#efede7', '#e4e2dc', '#71717a');
+        } else {
+          const blockH = m.rowsN * m.cardH + (m.rowsN - 1) * m.rowGap;
+          const availH = H - 338 - 218 - extraRowPad;
+          const startY = 218 + Math.max(10, Math.round((availH - blockH) / 2));
+          for (let i = 0; i < N; i++) {
+            const rIdx = Math.floor(i / m.cols);
+            const cIdx = i % m.cols;
+            const rowItems = Math.min(m.cols, N - rIdx * m.cols);
+            const rowW = rowItems * m.actualW + (rowItems - 1) * m.gap;
+            const x = Math.round((W - rowW) / 2) + cIdx * (m.actualW + m.gap);
+            const y = startY + rIdx * (m.cardH + m.rowGap);
+            drawBookTile(ctx, books[i], loadedImgs && loadedImgs[i], x, y, m.actualW, m.cardH, {
+              radius: 6,
+              softShadow: 'rgba(24,24,27,0.16)',
+              shadowBlur: 18,
+              shadowOffsetY: 9,
+              shadowFill: '#e7e5e0',
+              borderColor: 'rgba(24,24,27,0.08)',
+              borderWidth: 1
+            });
+          }
+          if (cardData.extraBooksCount > 0) {
+            ctx.fillStyle = '#71717a';
+            ctx.font = `600 16px ${sans}`;
+            ctx.textAlign = 'center';
+            ctx.fillText(`+${cardData.extraBooksCount} more finished book${cardData.extraBooksCount === 1 ? '' : 's'}`, W / 2, H - 322);
+            ctx.textAlign = 'left';
+          }
+        }
+
+        const statTop = H - 304;
+        ctx.fillStyle = '#e4e2dc';
+        ctx.fillRect(padX, statTop, innerW, 1);
+        drawStatRibbon(ctx, padX, statTop + 18, innerW, { val: '#18181b', lbl: '#78716c', rule: '#e4e2dc', valFont: serif });
+        ctx.fillStyle = '#e4e2dc';
+        ctx.fillRect(padX, statTop + 112, innerW, 1);
+        drawCadenceBars(
+          ctx,
+          cad.values,
+          cad.maxVal,
+          padX,
+          statTop + 144,
+          360,
+          44,
+          th.rich || '#18181b',
+          '#e4e2dc',
+          cad.kind === 'year' ? monthLetters : null,
+          '#78716c'
+        );
+        ctx.fillStyle = '#78716c';
+        ctx.font = `600 12px ${sans}`;
+        ctx.fillText(cad.kind === 'month' ? 'DAILY CADENCE' : 'MONTHLY CADENCE', padX, statTop + 134);
+        let ry = statTop + 150;
+        ctx.fillStyle = '#3f3f46';
+        ctx.font = `500 15px ${sans}`;
+        for (const line of rhythmLines.slice(0, 3)) {
+          ctx.fillText(line, padX + 392, ry, innerW - 392);
+          ry += 22;
+        }
+        drawFooter(ctx, H, { foot: '#a1a1aa' });
+        return { width: W, height: H };
+      }
+
+      if (styleName === 'eink') {
+        const m = computeGridMetrics(N, 424, 112, extraRowPad, 0, 360);
+        const H = m.H;
+        canvas.width = W;
+        canvas.height = H;
+        const ctx = canvas.getContext('2d');
+        ctx.fillStyle = '#f3f0e8';
+        ctx.fillRect(0, 0, W, H);
+
+        ctx.fillStyle = '#111111';
+        ctx.fillRect(padX, 60, innerW, 3);
+        ctx.fillRect(padX, 67, innerW, 1);
+        ctx.font = `600 14px ${mono}`;
+        ctx.fillText(`CROSSINK READING LOG · ${deviceStamp.toUpperCase()}`, padX, 98);
+        ctx.textAlign = 'right';
+        ctx.fillText(String(cardData.periodKey || '').toUpperCase(), W - padX, 98);
+        ctx.textAlign = 'left';
+        ctx.font = `700 50px ${serif}`;
+        ctx.fillText(cardData.periodTitle || 'Reading Wrap-Up', padX, 158);
+        ctx.font = `500 18px ${mono}`;
+        ctx.fillText(cardData.subtitle || '', padX, 190);
+        ctx.fillRect(padX, 208, innerW, 2);
+
+        drawStatRibbon(ctx, padX, 224, innerW, { val: '#111111', lbl: '#3f3f3f', rule: '#111111', valFont: serif, lblFont: mono });
+        ctx.fillStyle = '#111111';
+        ctx.fillRect(padX, 316, innerW, 1);
+
+        drawCadenceBars(
+          ctx,
+          cardData.dowSeconds || [0, 0, 0, 0, 0, 0, 0],
+          Math.max(0, ...(cardData.dowSeconds || [0])),
+          padX,
+          334,
+          250,
+          42,
+          '#111111',
+          '#d4d0c5',
+          ['M', 'T', 'W', 'T', 'F', 'S', 'S']
+        );
+        let ry = 344;
+        ctx.fillStyle = '#111111';
+        ctx.font = `600 15px ${mono}`;
+        for (const line of rhythmLines.slice(0, 3)) {
+          ctx.fillText(line, padX + 286, ry, innerW - 286);
+          ry += 22;
+        }
+        ctx.fillStyle = '#111111';
+        ctx.fillRect(padX, 404, innerW, 2);
+
+        if (N === 0) {
+          drawEmptyBox(ctx, padX, 464, innerW, 190, '#f3f0e8', '#111111', '#111111');
+        } else {
+          const blockH = m.rowsN * m.cardH + (m.rowsN - 1) * m.rowGap;
+          const availH = H - 112 - 424 - extraRowPad;
+          const startY = 424 + Math.max(10, Math.round((availH - blockH) / 2));
+          for (let i = 0; i < N; i++) {
+            const rIdx = Math.floor(i / m.cols);
+            const cIdx = i % m.cols;
+            const rowItems = Math.min(m.cols, N - rIdx * m.cols);
+            const rowW = rowItems * m.actualW + (rowItems - 1) * m.gap;
+            const x = Math.round((W - rowW) / 2) + cIdx * (m.actualW + m.gap);
+            const y = startY + rIdx * (m.cardH + m.rowGap);
+            drawBookTile(ctx, books[i], loadedImgs && loadedImgs[i], x, y, m.actualW, m.cardH, {
+              radius: 2,
+              hardShadow: '#111111',
+              borderColor: '#111111',
+              borderWidth: 1.5
+            });
+          }
+          if (cardData.extraBooksCount > 0) {
+            ctx.fillStyle = '#111111';
+            ctx.font = `600 16px ${mono}`;
+            ctx.textAlign = 'center';
+            ctx.fillText(`+${cardData.extraBooksCount} MORE FINISHED`, W / 2, H - 96);
+            ctx.textAlign = 'left';
+          }
+        }
+
+        ctx.fillStyle = '#111111';
+        ctx.fillRect(padX, H - 78, innerW, 1);
+        ctx.fillRect(padX, H - 73, innerW, 3);
+        drawFooter(ctx, H, { foot: '#111111', font: mono });
+        return { width: W, height: H };
+      }
+
+      if (styleName === 'shelf') {
+        const woodMap = {
+          oak: { wall: '#f5efe6', top: '#e2c9a6', face: '#c29b70', edge: '#8c6943', text: '#2c2218', muted: '#75624d', rule: '#dcccb6' },
+          walnut: { wall: '#eee7df', top: '#b8926f', face: '#8d6442', edge: '#5a3d26', text: '#261a12', muted: '#6e5745', rule: '#d2c2b2' },
+          slate: { wall: '#f1f5f9', top: '#cbd5e1', face: '#94a3b8', edge: '#64748b', text: '#0f172a', muted: '#64748b', rule: '#cbd5e1' }
+        };
+        const wp = woodMap[cardData.shelfTheme] || woodMap.oak;
+        const m = computeGridMetrics(N, 344, 152, extraRowPad, 34, 340);
+        const H = m.H;
+        canvas.width = W;
+        canvas.height = H;
+        const ctx = canvas.getContext('2d');
+        ctx.fillStyle = wp.wall;
+        ctx.fillRect(0, 0, W, H);
+
+        ctx.fillStyle = wp.muted;
+        ctx.font = `600 14px ${sans}`;
+        ctx.fillText(`CROSSINK BOOKSHELF · ${deviceStamp.toUpperCase()}`, padX, 82);
+        ctx.fillStyle = wp.text;
+        ctx.font = `700 46px ${serif}`;
+        ctx.fillText(cardData.periodTitle || 'Reading Wrap-Up', padX, 136);
+        ctx.fillStyle = wp.muted;
+        ctx.font = `500 19px ${sans}`;
+        ctx.fillText(cardData.subtitle || '', padX, 170);
+        ctx.fillStyle = wp.rule;
+        ctx.fillRect(padX, 192, innerW, 1);
+        drawStatRibbon(ctx, padX, 208, innerW, { val: wp.text, lbl: wp.muted, rule: wp.rule, valFont: serif });
+        ctx.fillStyle = wp.rule;
+        ctx.fillRect(padX, 302, innerW, 1);
+
+        if (N === 0) {
+          drawEmptyBox(ctx, padX, 380, innerW, 200, 'rgba(255,255,255,0.5)', wp.rule, wp.muted);
+        } else {
+          const blockH = m.rowsN * m.cardH + (m.rowsN - 1) * m.rowGap;
+          const availH = H - 152 - 344 - extraRowPad;
+          const startY = 344 + Math.max(10, Math.round((availH - blockH) / 2));
+          for (let rIdx = 0; rIdx < m.rowsN; rIdx++) {
+            const rowItems = Math.min(m.cols, N - rIdx * m.cols);
+            const rowW = rowItems * m.actualW + (rowItems - 1) * m.gap;
+            const startX = Math.round((W - rowW) / 2);
+            const y = startY + rIdx * (m.cardH + m.rowGap);
+            const plankY = y + m.cardH;
+            ctx.fillStyle = 'rgba(0,0,0,0.12)';
+            ctx.fillRect(padX - 8, plankY + 14, innerW + 16, 10);
+            ctx.fillStyle = wp.top;
+            ctx.fillRect(padX - 8, plankY, innerW + 16, 4);
+            ctx.fillStyle = wp.face;
+            ctx.fillRect(padX - 8, plankY + 4, innerW + 16, 8);
+            ctx.fillStyle = wp.edge;
+            ctx.fillRect(padX - 8, plankY + 12, innerW + 16, 3);
+
+            for (let cIdx = 0; cIdx < rowItems; cIdx++) {
+              const idx = rIdx * m.cols + cIdx;
+              const x = startX + cIdx * (m.actualW + m.gap);
+              drawBookTile(ctx, books[idx], loadedImgs && loadedImgs[idx], x, y, m.actualW, m.cardH, {
+                radius: 3,
+                edgeColor: 'rgba(0,0,0,0.22)',
+                borderColor: 'rgba(0,0,0,0.18)',
+                borderWidth: 1
+              });
+            }
+          }
+          if (cardData.extraBooksCount > 0) {
+            ctx.fillStyle = wp.muted;
+            ctx.font = `600 16px ${sans}`;
+            ctx.textAlign = 'center';
+            ctx.fillText(`+${cardData.extraBooksCount} more finished book${cardData.extraBooksCount === 1 ? '' : 's'}`, W / 2, H - 118);
+            ctx.textAlign = 'left';
+          }
+        }
+
+        if (rhythmLines.length > 0) {
+          ctx.fillStyle = wp.muted;
+          ctx.font = `500 16px ${sans}`;
+          ctx.fillText(rhythmLines.slice(0, 2).join('  ·  '), padX, H - 86, innerW);
+        }
+        drawFooter(ctx, H, { foot: wp.muted });
+        return { width: W, height: H };
+      }
+
+      // 'obsidian' — Minimalist Matte Dark
+      const m = computeGridMetrics(N, 420, 114, extraRowPad, 0, 350);
+      const H = m.H;
+      canvas.width = W;
+      canvas.height = H;
+      const ctx = canvas.getContext('2d');
+      const bg = ctx.createLinearGradient(0, 0, 0, H);
+      bg.addColorStop(0, th.bg1 || '#0b1410');
+      bg.addColorStop(1, th.bg2 || '#13221a');
+      ctx.fillStyle = bg;
+      ctx.fillRect(0, 0, W, H);
+      const glow = ctx.createRadialGradient(W / 2, 120, 20, W / 2, 120, 560);
+      glow.addColorStop(0, `rgba(${rgb[0]},${rgb[1]},${rgb[2]},0.12)`);
+      glow.addColorStop(1, 'rgba(0,0,0,0)');
+      ctx.fillStyle = glow;
+      ctx.fillRect(0, 0, W, H);
+      rRectPath(ctx, 32, 32, W - 64, H - 64, 24);
+      ctx.strokeStyle = 'rgba(255,255,255,0.12)';
+      ctx.lineWidth = 1;
+      ctx.stroke();
+
+      ctx.fillStyle = th.mid || '#48bb78';
+      ctx.font = `700 15px ${sans}`;
+      ctx.fillText(`CROSSINK · ${deviceStamp.toUpperCase()}`, padX, 92);
+      ctx.fillStyle = '#f8fafc';
+      ctx.font = `700 46px ${sans}`;
+      ctx.fillText(cardData.periodTitle || 'Reading Wrap-Up', padX, 148);
+      ctx.fillStyle = '#94a3b8';
+      ctx.font = `500 19px ${sans}`;
+      ctx.fillText(cardData.subtitle || '', padX, 182);
+      ctx.fillStyle = th.mid || '#48bb78';
+      ctx.fillRect(padX, 204, 72, 3);
+      ctx.fillStyle = 'rgba(255,255,255,0.12)';
+      ctx.fillRect(padX + 78, 205, innerW - 78, 1);
+
+      drawStatRibbon(ctx, padX, 224, innerW, { val: th.pale || '#f8fafc', lbl: '#94a3b8', rule: 'rgba(255,255,255,0.12)' });
+      ctx.fillStyle = 'rgba(255,255,255,0.1)';
+      ctx.fillRect(padX, 316, innerW, 1);
+      drawCadenceBars(
+        ctx,
+        cad.values,
+        cad.maxVal,
+        padX,
+        336,
+        360,
+        42,
+        th.mid || '#48bb78',
+        'rgba(255,255,255,0.12)',
+        cad.kind === 'year' ? monthLetters : null,
+        '#94a3b8'
+      );
+      ctx.fillStyle = '#cbd5e1';
+      ctx.font = `500 15px ${sans}`;
+      let ry = 342;
+      for (const line of rhythmLines.slice(0, 3)) {
+        ctx.fillText(line, padX + 392, ry, innerW - 392);
+        ry += 22;
+      }
+
+      if (N === 0) {
+        drawEmptyBox(ctx, padX, 460, innerW, 190, 'rgba(255,255,255,0.04)', 'rgba(255,255,255,0.12)', '#94a3b8');
+      } else {
+        const blockH = m.rowsN * m.cardH + (m.rowsN - 1) * m.rowGap;
+        const availH = H - 114 - 420 - extraRowPad;
+        const startY = 420 + Math.max(10, Math.round((availH - blockH) / 2));
+        for (let i = 0; i < N; i++) {
+          const rIdx = Math.floor(i / m.cols);
+          const cIdx = i % m.cols;
+          const rowItems = Math.min(m.cols, N - rIdx * m.cols);
+          const rowW = rowItems * m.actualW + (rowItems - 1) * m.gap;
+          const x = Math.round((W - rowW) / 2) + cIdx * (m.actualW + m.gap);
+          const y = startY + rIdx * (m.cardH + m.rowGap);
+          drawBookTile(ctx, books[i], loadedImgs && loadedImgs[i], x, y, m.actualW, m.cardH, {
+            radius: 8,
+            softShadow: 'rgba(0,0,0,0.45)',
+            shadowBlur: 18,
+            shadowOffsetY: 8,
+            shadowFill: '#0b0e12',
+            borderColor: 'rgba(255,255,255,0.12)',
+            borderWidth: 1
+          });
+        }
+        if (cardData.extraBooksCount > 0) {
+          ctx.fillStyle = '#94a3b8';
+          ctx.font = `600 16px ${sans}`;
+          ctx.textAlign = 'center';
+          ctx.fillText(`+${cardData.extraBooksCount} more finished book${cardData.extraBooksCount === 1 ? '' : 's'}`, W / 2, H - 90);
+          ctx.textAlign = 'left';
+        }
+      }
+      drawFooter(ctx, H, { foot: '#64748b' });
+      return { width: W, height: H };
+    }
+
+    function openWrapUpPreviewModal(info) {
+      if (wrapUpPreviewState.previewUrl && typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
+        try {
+          URL.revokeObjectURL(wrapUpPreviewState.previewUrl);
+        } catch (_) {}
+      }
+      let previewUrl = '';
+      if (info.blob && typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
+        try {
+          previewUrl = URL.createObjectURL(info.blob);
+        } catch (_) {}
+      }
+      Object.assign(wrapUpPreviewState, info, { previewUrl });
+      globalThis.__SG_LAST_WRAPUP_PREVIEW = {
+        filename: info.filename,
+        mime: (info.blob && info.blob.type) || 'image/png',
+        size: (info.blob && info.blob.size) || 0,
+        cardData: info.cardData,
+        usedClothboundFallback: info.usedClothboundFallback,
+        coversLoaded: info.coversLoaded,
+        width: info.width,
+        height: info.height,
+        maxBooks: info.maxBooks,
+        style: info.style || wrapUpStyle
+      };
+
+      const modal = $('#sg-wrapup-modal');
+      const titleEl = $('#sg-wrapup-title');
+      const imgEl = $('#sg-wrapup-img');
+      const metaEl = $('#sg-wrapup-meta');
+      const tabsEl = $('#sg-wrapup-mode-tabs');
+      const styleTabsEl = $('#sg-wrapup-style-tabs');
+      if (styleTabsEl) {
+        for (const btn of styleTabsEl.querySelectorAll('button[data-wrapup-style]')) {
+          const val = btn.getAttribute('data-wrapup-style');
+          const active = val === String(info.style || wrapUpStyle);
+          btn.classList.toggle('sg-tab-active', active);
+          if (typeof btn.setAttribute === 'function') btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+        }
+      }
+      if (titleEl) titleEl.textContent = (info.cardData && info.cardData.periodTitle) || 'Reading Wrap-Up';
+      if (imgEl && previewUrl) {
+        if (typeof imgEl.setAttribute === 'function') imgEl.setAttribute('src', previewUrl);
+        imgEl.src = previewUrl;
+      }
+      if (metaEl) {
+        const shownN = info.cardData && info.cardData.books ? info.cardData.books.length : 0;
+        metaEl.textContent = `${info.width}×${info.height} · ${info.coversLoaded}/${shownN} cover(s)`;
+      }
+      if (tabsEl) {
+        const tot = (info.cardData && info.cardData.totalFinishedBooks) || 0;
+        tabsEl.style.display = tot > 8 ? '' : 'none';
+        for (const btn of tabsEl.querySelectorAll('button[data-wrapup-max]')) {
+          const val = btn.getAttribute('data-wrapup-max');
+          if (val === 'all') btn.textContent = `All (${tot})`;
+          const active = String(val) === String(info.maxBooks);
+          btn.classList.toggle('sg-tab-active', active);
+          if (typeof btn.setAttribute === 'function') btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+        }
+      }
+      if (modal) {
+        modal.classList.add('show');
+        if (typeof modal.setAttribute === 'function') modal.setAttribute('aria-hidden', 'false');
+      }
+    }
+
+    function closeWrapUpPreviewModal() {
+      const modal = $('#sg-wrapup-modal');
+      if (modal) {
+        modal.classList.remove('show');
+        if (typeof modal.setAttribute === 'function') modal.setAttribute('aria-hidden', 'true');
+      }
+      if (wrapUpPreviewState.previewUrl && typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
+        try {
+          URL.revokeObjectURL(wrapUpPreviewState.previewUrl);
+        } catch (_) {}
+      }
+      wrapUpPreviewState.previewUrl = '';
+    }
+
+    function saveWrapUpPreviewPng() {
+      if (!wrapUpPreviewState.blob || !wrapUpPreviewState.filename) return;
+      downloadBlobFile(wrapUpPreviewState.filename, wrapUpPreviewState.blob, {
+        cardData: wrapUpPreviewState.cardData,
+        usedClothboundFallback: wrapUpPreviewState.usedClothboundFallback,
+        coversLoaded: wrapUpPreviewState.coversLoaded
+      });
+      const tot = wrapUpPreviewState.cardData ? wrapUpPreviewState.cardData.booksFinished : 0;
+      const savedName = wrapUpPreviewState.filename;
+      const cLoaded = wrapUpPreviewState.coversLoaded;
+      const shown = wrapUpPreviewState.cardData && wrapUpPreviewState.cardData.books ? wrapUpPreviewState.cardData.books.length : 0;
+      closeWrapUpPreviewModal();
+      setBanner(`Saved ${savedName} (${tot} finished book(s), ${cLoaded}/${shown} cover(s)).`, 'ok');
+    }
+
+    function canvasToPngBlob(canvas) {
+      return new Promise((resolve, reject) => {
+        if (!canvas || typeof canvas.toBlob !== 'function') {
+          reject(new Error('Canvas PNG export is unavailable in this browser.'));
+          return;
+        }
+        try {
+          canvas.toBlob((blob) => {
+            if (!blob) reject(new Error('Failed to encode wrap-up PNG image.'));
+            else resolve(blob);
+          }, 'image/png');
+        } catch (err) {
+          reject(err);
+        }
+      });
+    }
+
+    async function exportWrapUpCard(scope, maxBooks = 'all', style = wrapUpStyle) {
+      const scopeStr = String(scope || 'year');
+      const maxStr = String(maxBooks === undefined || maxBooks === null ? 'all' : maxBooks);
+      const styleStr = VALID_WRAPUP_STYLES.includes(style) ? style : wrapUpStyle;
+      await runExclusive('Generating Wrap-Up Card...', async () => {
+        const blobUrls = [];
+        beginBatchCancelScope();
+        try {
+          setSyncProgress(8, 'Preparing wrap-up card...', 'active', 'Wrap-Up Card');
+          const archYears = getArchivedYearsList();
+          const targetYear = /^\d{4}/.test(scopeStr) ? scopeStr.slice(0, 4) : statsSelectedYear || String(new Date().getFullYear());
+          const needLoad =
+            statsSelectedYear === 'all' || scopeStr === 'all'
+              ? archYears
+              : archYears.includes(targetYear)
+                ? [targetYear]
+                : [];
+          if (needLoad.length > 0 && needLoad.some((y) => !loadedHistoryArchives[y])) {
+            await ensureHistoryArchivesLoaded(needLoad);
+          }
+
+          const rows = cachedBookRows || (cachedBookRows = buildBookRows());
+          const combinedHist = getCombinedHistoryForTarget(targetYear);
+          const sgGoalYears = Object.keys(storygraphGoals || {});
+          const stats = computeReadingStats(rows, combinedHist, {
+            year: statsSelectedYear || undefined,
+            extraYears: Array.from(new Set([...archYears, ...sgGoalYears]))
+          });
+          const cardData = buildWrapUpCardData(stats, rows, combinedHist, {
+            scope: scopeStr,
+            maxBooks: maxStr === 'all' ? 'all' : Number(maxStr) || 8,
+            barTheme,
+            cardStyle: styleStr,
+            shelfTheme,
+            deviceLabel,
+            yearlyGoals,
+            storygraphGoals,
+            formatDuration
+          });
+
+          const filename = `storygraph-wrapup-${cardData.periodKey}.png`;
+          const canvas = typeof document !== 'undefined' && typeof document.createElement === 'function'
+            ? document.createElement('canvas')
+            : null;
+          const ctx = canvas && typeof canvas.getContext === 'function' ? canvas.getContext('2d') : null;
+          if (!ctx) {
+            throw new Error('Browser canvas rendering is not supported here.');
+          }
+
+          const hasDeviceProxy = Boolean(api && typeof api.fetchToSd === 'function' && typeof api.pluginFile === 'function');
+          const totalBooks = cardData.books.length;
+          const loadedImgs = [];
+          let fetchedCount = 0;
+          let cancelled = false;
+          for (let i = 0; i < totalBooks; i++) {
+            if (syncProgState.cancelRequested) {
+              cancelled = true;
+              break;
+            }
+            const b = cardData.books[i];
+            if (!b || !b.coverUrl) {
+              loadedImgs.push(null);
+              continue;
+            }
+            const wasCached = wrapUpCoverCache.has(b.coverUrl);
+            if (!wasCached && fetchedCount > 0) {
+              await sleepMs(80);
+              if (syncProgState.cancelRequested) {
+                cancelled = true;
+                break;
+              }
+            }
+            const pct = 15 + Math.round(((i + 1) / Math.max(1, totalBooks)) * 70);
+            setSyncProgress(pct, `Loading cover ${i + 1}/${totalBooks}: ${b.title}`, 'active', 'Fetching covers');
+            if (!wasCached) fetchedCount++;
+            if (hasDeviceProxy) {
+              const blob = await fetchCoverBlobViaDevice(b.coverUrl);
+              if (blob) {
+                const res = await loadImageFromBlob(blob);
+                if (res.blobUrl) blobUrls.push(res.blobUrl);
+                loadedImgs.push(res.img || null);
+              } else {
+                // Keep slot clothbound instead of falling back to an untrusted cross-origin image that can taint the whole canvas.
+                loadedImgs.push(null);
+              }
+            } else {
+              loadedImgs.push(await loadCanvasImageSafe(b.coverUrl, 1500));
+            }
+          }
+
+          if (cancelled) {
+            hideSyncProgress();
+            setBanner('Wrap-Up Card export cancelled.', 'muted');
+            return;
+          }
+
+          setSyncProgress(90, 'Rendering wrap-up preview...', 'active', 'Rendering');
+          let dims = renderWrapUpCardToCanvas(canvas, cardData, loadedImgs);
+
+          let outBlob;
+          let usedClothboundFallback = false;
+          try {
+            outBlob = await canvasToPngBlob(canvas);
+          } catch (err) {
+            usedClothboundFallback = true;
+            dims = renderWrapUpCardToCanvas(canvas, cardData, loadedImgs.map(() => null));
+            outBlob = await canvasToPngBlob(canvas);
+          }
+
+          const coversLoaded = usedClothboundFallback ? 0 : loadedImgs.filter(Boolean).length;
+          hideSyncProgress();
+          openWrapUpPreviewModal({
+            scope: scopeStr,
+            maxBooks: maxStr,
+            style: styleStr,
+            filename,
+            blob: outBlob,
+            cardData,
+            usedClothboundFallback,
+            coversLoaded,
+            width: (dims && dims.width) || 1080,
+            height: (dims && dims.height) || 1350
+          });
+          setBanner(`Preview ready for ${cardData.periodTitle} (${coversLoaded}/${totalBooks} cover(s)). Click Save PNG to download.`, 'ok');
+        } catch (err) {
+          failSyncProgress(err, 25, 'Export failed');
+          throw err;
+        } finally {
+          endBatchCancelScope();
+          if (typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
+            for (const u of blobUrls) {
+              try {
+                URL.revokeObjectURL(u);
+              } catch (_) {}
+            }
+          }
+        }
+      });
+    }
+
     async function readFileAsText(file) {
       if (typeof file.text === 'function') {
         return await file.text();
@@ -3844,12 +5025,46 @@
       await runExclusive('Fetching StoryGraph To-Read shelf...', async () => {
         setSyncProgress(25, 'Fetching StoryGraph To-Read shelf...', 'active', 'Fetching');
         try {
-          const url = homepageToReadUrl || `${BASE_URL}/to-read`;
+          const isUserToReadUrl = (u) => /^https?:\/\/[^/]+\/to-read\/[^/?#]+/i.test(String(u || ''));
+          const deriveToReadFromProfile = (profUrl) => {
+            const pm = String(profUrl || '').match(/\/profile\/([^/?#]+)/i);
+            return pm ? `${BASE_URL}/to-read/${pm[1]}` : '';
+          };
+          let url = isUserToReadUrl(homepageToReadUrl)
+            ? homepageToReadUrl
+            : deriveToReadFromProfile(storygraphProfileUrl);
+          if (!url) {
+            // Bare /to-read isn't a valid page; discover the per-user URL from the homepage.
+            const home = parseStoryGraphHomepage(await fetchStoryGraphHtml(BASE_URL + '/'));
+            if (home.toReadUrl) homepageToReadUrl = home.toReadUrl;
+            const prevProfile = storygraphProfileUrl;
+            if (home.profileUrl) storygraphProfileUrl = home.profileUrl;
+            if (storygraphProfileUrl && storygraphProfileUrl !== prevProfile) {
+              try {
+                await persistPrefsToSd();
+              } catch (_) {}
+            }
+            const derived = deriveToReadFromProfile(storygraphProfileUrl);
+            url = isUserToReadUrl(home.toReadUrl) ? home.toReadUrl : derived || home.toReadUrl;
+            if (!url) throw new Error('Could not find your To-Read shelf link. Reconnect StoryGraph in Account Settings.');
+          }
           const html = await fetchStoryGraphHtml(url);
           const parsed = parseStoryGraphShelfPage(html, 'to-read');
           toReadBooks = parsed.books || [];
+          const rowsNow = buildBookRows();
+          const hasLinkedTbr = rowsNow.some((r) => classifyBookRow(r) === 'to-read');
+          const qMatches = findAllCurrentReadMatches(rowsNow, getQuickLinkCandidates());
+          if (settingsModalOpen) closeSettingsModal();
+          if (toReadBooks.length > 0 && !hasLinkedTbr && qMatches.length === 0) {
+            activeFilter = 'to-read';
+          }
           renderBooks();
-          const msg = `Loaded ${toReadBooks.length} To-Read book(s) for quick linking.`;
+          const msg =
+            qMatches.length > 0
+              ? `Loaded ${toReadBooks.length} To-Read book(s) — ${qMatches.length} match unlinked SD book(s) for Quick Link.`
+              : toReadBooks.length > 0
+                ? `Loaded ${toReadBooks.length} StoryGraph To-Read book(s) — shown in To Be Read.`
+                : 'Your StoryGraph To-Read shelf appears empty.';
           setSyncProgress(100, msg, 'done', 'Loaded');
           setBanner(msg, toReadBooks.length > 0 ? 'ok' : 'muted');
         } catch (err) {
@@ -4117,21 +5332,36 @@
       }
     }
 
+    function applyThemeAttrs() {
+      const wrapEl = $('.sg-wrap');
+      if (wrapEl && typeof wrapEl.setAttribute === 'function') {
+        wrapEl.setAttribute('data-shelf-theme', shelfTheme);
+        wrapEl.setAttribute('data-bar-theme', barTheme);
+      }
+      const syncEl = $('#sg-sync-progress');
+      if (syncEl && typeof syncEl.setAttribute === 'function') {
+        syncEl.setAttribute('data-bar-theme', barTheme);
+      }
+    }
+
     function syncSettingsInputs() {
       const cInput = $('#sg-cookie-input');
       const uInput = $('#sg-ua-input');
       const acInput = $('#sg-auto-compact');
-      const owInput = $('#sg-overwrite-lower');
       const jnInput = $('#sg-journal-notes');
       const dlInput = $('#sg-device-label');
       if (cInput) cInput.value = lsGet(LS_COOKIE_KEY, '');
       if (uInput) uInput.value = userAgent || '';
       if (acInput) acInput.checked = autoCompact;
-      if (owInput) owInput.checked = overwriteLowerInBatch;
       if (jnInput) jnInput.checked = includeJournalNotes;
       if (dlInput) dlInput.value = deviceLabel || DEFAULT_DEVICE_LABEL;
       const sortEl = $('#sg-book-sort');
       if (sortEl) sortEl.value = VALID_SORTS.includes(bookSort) ? bookSort : 'smart';
+      const shelfThemeEl = $('#sg-shelf-theme');
+      if (shelfThemeEl) shelfThemeEl.value = shelfTheme;
+      const barThemeEl = $('#sg-bar-theme');
+      if (barThemeEl) barThemeEl.value = barTheme;
+      applyThemeAttrs();
       syncViewToggle();
       updateCookieBadge();
       updateJournalNotePreview();
@@ -4154,15 +5384,29 @@
       const sgGoalObj = stats.year !== 'all' && storygraphGoals ? storygraphGoals[stats.year] : null;
       if (badgeEl) {
         const streakPart = stats.currentStreak > 0 ? ` · ${stats.currentStreak}d streak` : '';
+        let goalPct = null;
+        if (stats.year !== 'all') {
+          const sgTarget = sgGoalObj && (sgGoalObj.pages || sgGoalObj.books || sgGoalObj.hours);
+          if (sgTarget && Number(sgTarget.target) > 0) {
+            goalPct = Math.min(100, Math.round((Number(sgTarget.current || 0) / Number(sgTarget.target)) * 100));
+          } else {
+            const localGoal = Number(yearlyGoals && yearlyGoals[stats.year]) || 0;
+            const localProg = localGoal > 0 ? computeYearlyGoalProgress(stats.booksRead, localGoal, stats.year) : null;
+            if (localProg) goalPct = localProg.pct;
+          }
+        }
+        const goalPart = goalPct !== null ? ` · ${goalPct}% goal` : '';
         if (stats.booksRead === 0 && stats.totalSeconds === 0 && stats.pagesRead === 0 && sgGoalObj) {
           const g = sgGoalObj.pages || sgGoalObj.books || sgGoalObj.hours;
           const unit = sgGoalObj.pages ? 'pages' : sgGoalObj.books ? 'books' : 'hrs';
-          badgeEl.textContent = g ? `${yearTag}: ${g.current.toLocaleString()} / ${g.target.toLocaleString()} ${unit}` : 'Goals synced';
+          badgeEl.textContent = g
+            ? `${yearTag}: ${g.current.toLocaleString()} / ${g.target.toLocaleString()} ${unit}${goalPct !== null ? ` (${goalPct}%)` : ''}`
+            : 'Goals synced';
         } else {
           badgeEl.textContent =
             stats.booksRead === 0 && stats.totalSeconds === 0 && stats.pagesRead === 0
               ? 'No reading data yet'
-              : `${yearTag}: ${stats.booksRead} read · ${timeLabel}${streakPart}`;
+              : `${yearTag}: ${stats.booksRead} read · ${timeLabel}${goalPart}${streakPart}`;
         }
       }
       if (!bodyEl) return;
@@ -4648,8 +5892,13 @@
         renderedBarPctByKey[row.key] = { device: devPct, synced: syncedBarPct };
         const ahead = Boolean(m) && syncedBarPct < devPct;
         const isDoneBar = Boolean(m) && (m.status === 'read' || (devPct === 100 && syncedBarPct === 100));
-        const fillCls = ahead ? ' sg-progress-ahead' : isDoneBar ? ' sg-progress-done' : '';
-        const syncedCls = isDoneBar ? ' sg-progress-done' : '';
+        const fillCls =
+          (ahead ? ' sg-progress-ahead' : isDoneBar ? ' sg-progress-done' : '') +
+          (devPct <= 0 ? ' sg-bar-empty' : devPct >= 100 ? ' sg-bar-full' : '') +
+          (m && !ahead ? ' sg-bar-under' : '');
+        const syncedCls =
+          (isDoneBar ? ' sg-progress-done' : '') +
+          (syncedBarPct <= 0 ? ' sg-bar-empty' : syncedBarPct >= 100 ? ' sg-bar-full' : '');
         const barTip = !m
           ? `On device: ${devPct}% (not linked)`
           : ahead
@@ -4868,13 +6117,16 @@
         const cleanJournalBtnHtml = m
           ? sgBtn('sg-btn-sm sg-btn-ghost', `data-act="clean-journal" data-key="${esc(row.key)}" title="Scan and clean stray 0% or duplicate 100% entries in this book's StoryGraph journal"`, 'Clean Journal')
           : '';
+        const repostJournalBtnHtml = m
+          ? sgBtn('sg-btn-sm sg-btn-ghost', `data-act="repost-journal" data-key="${esc(row.key)}" title="Re-queue every session and post any that are missing from this book's StoryGraph journal"`, 'Re-post Journal')
+          : '';
         const syncJournalBtnHtml =
           m && unsyncedHistCount > 0
             ? sgBtn('sg-btn-sm', `data-act="sync-journal" data-key="${esc(row.key)}" title="Post unsynced reading sessions to StoryGraph Reading Journal"`, `Sync Journal (${unsyncedHistCount})`)
             : '';
         const histBtnHtml =
-          journalLinkHtml || reviewLinkHtml || quotesBtnHtml || cleanJournalBtnHtml || syncJournalBtnHtml
-            ? `<div class="sg-history-foot"><div class="sg-row">${journalLinkHtml}${reviewLinkHtml}</div><div class="sg-row">${quotesBtnHtml}${cleanJournalBtnHtml}${syncJournalBtnHtml}</div></div>`
+          journalLinkHtml || reviewLinkHtml || quotesBtnHtml || cleanJournalBtnHtml || repostJournalBtnHtml || syncJournalBtnHtml
+            ? `<div class="sg-history-foot"><div class="sg-row">${journalLinkHtml}${reviewLinkHtml}</div><div class="sg-row">${quotesBtnHtml}${cleanJournalBtnHtml}${repostJournalBtnHtml}${syncJournalBtnHtml}</div></div>`
             : '';
         const unsyncedBadge =
           reconcileCount > 0
@@ -5001,54 +6253,15 @@
     }
 
     function renderReadBookcase(items) {
-      if (!items || items.length === 0) return '';
-      const { years, hasUndated, counts } = groupReadRowsByYear(items);
-      if (readBookcaseYear !== 'all' && !(counts[readBookcaseYear] > 0)) {
-        readBookcaseYear = 'all';
-      }
-      const showYearBar = years.length >= 2 || (years.length >= 1 && hasUndated);
-      let yearBarHtml = '';
-      if (showYearBar) {
-        const chipOrder = ['all', ...years, ...(hasUndated ? ['undated'] : [])];
-        yearBarHtml =
-          `<div class="sg-case-years" role="group" aria-label="Filter read bookcase by year">` +
-            chipOrder
-              .map((yr) => {
-                const lbl = yr === 'all' ? 'All' : yr === 'undated' ? 'Undated' : yr;
-                const active = readBookcaseYear === yr;
-                return `<button type="button" class="sg-tab${active ? ' sg-tab-active' : ''}" data-read-year="${esc(yr)}" aria-pressed="${active ? 'true' : 'false'}">${esc(lbl)} (${counts[yr] || 0})</button>`;
-              })
-              .join('') +
-          `</div>`;
-      }
-      const filteredItems =
-        readBookcaseYear === 'all' ? items : items.filter((r) => getRowFinishYear(r) === readBookcaseYear);
-      const total = filteredItems.length;
-      if (total === 0) return yearBarHtml;
-      const visibleCount = Math.min(total, readBookcaseLimit);
-      const visible = filteredItems.slice(0, visibleCount);
-      const shelves = [];
-      for (let i = 0; i < visible.length; i += READ_SPINES_PER_SHELF) {
-        const chunk = visible.slice(i, i + READ_SPINES_PER_SHELF);
-        const decorHtml = chunk.length < READ_SPINES_PER_SHELF ? renderCaseDecorHtml() : '';
-        shelves.push(
-          `<div class="sg-case-shelf">` +
-            `<div class="sg-case-row">${chunk.map((row) => renderBookCard(row, { asSpine: true })).join('')}${decorHtml}</div>` +
-            `<div class="sg-case-plank" aria-hidden="true"></div>` +
-          `</div>`
-        );
-      }
-      const moreHtml =
-        total > visibleCount
-          ? `<div class="sg-case-more">` +
-              `<span class="sg-muted">Showing ${visibleCount} of ${total} read books</span>` +
-              `<div class="sg-row">` +
-                `<button type="button" class="sg-btn sg-btn-sm" data-read-more="page">Show ${Math.min(READ_BOOKCASE_PAGE_SIZE, total - visibleCount)} more</button>` +
-                `<button type="button" class="sg-btn sg-btn-sm sg-btn-ghost" data-read-more="all">Show all (${total})</button>` +
-              `</div>` +
-            `</div>`
-          : '';
-      return yearBarHtml + shelves.join('') + moreHtml;
+      const res = renderReadBookcaseHtml(items, {
+        readBookcaseYear,
+        readBookcaseLimit,
+        perShelf: READ_SPINES_PER_SHELF,
+        pageSize: READ_BOOKCASE_PAGE_SIZE,
+        renderCard: renderBookCard
+      });
+      readBookcaseYear = res.activeYear;
+      return res.html;
     }
 
     function findBookCardEl(listEl, key) {
@@ -5191,10 +6404,79 @@
       }
     }
 
+    function clearTbrRollTimer() {
+      if (tbrRollTimer) {
+        clearTimeout(tbrRollTimer);
+        tbrRollTimer = null;
+      }
+    }
+
+    function getTbrSpinnerCandidates(rows) {
+      const list = Array.isArray(rows) ? rows : [];
+      const linkedTbr = list.filter((r) => classifyBookRow(r) === 'to-read');
+      if (linkedTbr.length > 0) return linkedTbr;
+      return (Array.isArray(toReadBooks) ? toReadBooks : [])
+        .filter((b) => b && b.bookId)
+        .map((b) => ({
+          key: `remote:${b.bookId}`,
+          bookId: b.bookId,
+          title: b.title || 'Untitled',
+          author: b.author || '',
+          pages: b.pages || 0,
+          coverUrl: b.coverUrl || '',
+          isRemote: true
+        }));
+    }
+
+    function spinTbrPicker(opts = {}) {
+      clearTbrRollTimer();
+      const bucket = typeof opts.bucket === 'string' ? opts.bucket : tbrPickerState.bucket || 'any';
+      const rows = cachedBookRows || buildBookRows();
+      const candidates = getTbrSpinnerCandidates(rows);
+      const res = pickRandomTbrBook(candidates, {
+        lengthBucket: bucket,
+        excludeKey: opts.excludeKey || '',
+        rng: opts.rng
+      });
+      const reducedMotion =
+        typeof window !== 'undefined' &&
+        typeof window.matchMedia === 'function' &&
+        window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+      const shouldAnimate = opts.animate !== false && !reducedMotion && typeof window !== 'undefined' && res.pick && candidates.length >= 2;
+      tbrPickerState = {
+        open: true,
+        bucket: res.bucket,
+        pick: res.pick,
+        matchedCount: res.matchedCount,
+        totalTbr: res.totalTbr,
+        rolling: Boolean(shouldAnimate),
+        rollingTitle: shouldAnimate ? candidates[0].title || '' : ''
+      };
+      renderBooks({ reuseRows: true });
+      if (shouldAnimate) {
+        let step = 0;
+        const nextStep = () => {
+          step++;
+          if (step < 4) {
+            tbrPickerState.rollingTitle = candidates[step % candidates.length].title || '';
+            renderBooks({ reuseRows: true });
+            tbrRollTimer = setTimeout(nextStep, 80);
+          } else {
+            tbrRollTimer = null;
+            tbrPickerState.rolling = false;
+            tbrPickerState.rollingTitle = '';
+            renderBooks({ reuseRows: true });
+          }
+        };
+        tbrRollTimer = setTimeout(nextStep, 80);
+      }
+    }
+
     function renderBooks(opts = {}) {
       const listEl = $('#sg-books-list');
       const allRows = opts && opts.reuseRows && cachedBookRows ? cachedBookRows : (cachedBookRows = buildBookRows());
       renderHeaderStats(allRows);
+      renderQuotesBrowser(allRows);
       if (!listEl) return;
       syncViewToggle();
       const anchorKey = opts && opts.anchorKey ? opts.anchorKey : null;
@@ -5240,9 +6522,20 @@
       if (filtered.length === 0) {
         const qTrim = bookSearchQuery.trim();
         if (activeFilter === 'to-read' && !qTrim) {
+          const remoteHtml = renderFetchedToReadPanelHtml(toReadBooks, allRows, { collapsible: false });
+          const pickerHtml = tbrPickerState.open ? renderTbrPickerHtml(tbrPickerState) : '';
+          const tbrBar = toReadBooks.length > 0
+            ? `<div class="sg-tbr-bar">` +
+                `<span class="sg-muted" style="font-size:0.86em">Showing ${toReadBooks.length} StoryGraph To-Read book(s) — link to SD files anytime.</span>` +
+                `<button type="button" class="sg-btn sg-btn-sm sg-btn-primary" data-tbr-act="open" title="Pick a random book from To Be Read">Pick Next Read</button>` +
+              `</div>`
+            : '';
           listEl.innerHTML =
             quickBarHtml +
-            `<div class="sg-empty-card sg-empty-inline"><span class="sg-muted">No books in To Be Read yet.</span>` +
+            tbrBar +
+            pickerHtml +
+            remoteHtml +
+            `<div class="sg-empty-card sg-empty-inline"><span class="sg-muted">${toReadBooks.length > 0 ? 'No linked SD books in To Be Read yet.' : 'No books in To Be Read yet.'}</span>` +
             `<div class="sg-row" style="justify-content:center">` +
               `<button type="button" class="sg-btn sg-btn-sm sg-btn-primary" data-empty-act="fetch-toread">Fetch To-Read</button>` +
               `<button type="button" class="sg-btn sg-btn-sm" data-empty-act="open-sd">Browse SD Library</button>` +
@@ -5312,14 +6605,24 @@
         listEl.innerHTML =
           quickBarHtml +
           sections
-          .filter((s) => s.items.length > 0)
+          .filter((s) => s.items.length > 0 || (s.key === 'to-read' && toReadBooks.length > 0))
           .map((s) => {
             const isReadCase = s.key === 'read';
+            const isTbrSec = s.key === 'to-read';
             const bodyCls = isReadCase ? 'sg-section-body sg-bookcase' : 'sg-section-body';
-            const bodyHtml = isReadCase ? renderReadBookcase(s.items) : s.items.map(renderBookCard).join('');
+            let bodyHtml = isReadCase ? renderReadBookcase(s.items) : s.items.map(renderBookCard).join('');
+            let sumActHtml = '';
+            let countLabel = String(s.items.length);
+            if (isTbrSec) {
+              const tbrPickerHtml = tbrPickerState.open ? renderTbrPickerHtml(tbrPickerState) : '';
+              const tbrRemoteHtml = renderFetchedToReadPanelHtml(toReadBooks, allRows, { collapsible: s.items.length > 0 });
+              bodyHtml = tbrPickerHtml + bodyHtml + tbrRemoteHtml;
+              sumActHtml = '<button type="button" class="sg-btn sg-btn-sm sg-sec-act" data-tbr-act="open" title="Pick a random book from To Be Read">Pick Next Read</button>';
+              if (s.items.length === 0 && toReadBooks.length > 0) countLabel = `${toReadBooks.length} SG`;
+            }
             return (
               `<details class="sg-section" data-section="${s.key}"${s.open ? ' open' : ''}>` +
-                `<summary class="sg-section-sum"><span class="sg-section-title">${s.label}</span><span class="sg-section-count">${s.items.length}</span></summary>` +
+                `<summary class="sg-section-sum"><span class="sg-section-title">${s.label}</span>${sumActHtml}<span class="sg-section-count">${countLabel}</span></summary>` +
                 `<div class="${bodyCls}">${bodyHtml}</div>` +
               `</details>`
             );
@@ -5331,7 +6634,16 @@
         listEl.innerHTML = `<div class="sg-shelf-grid sg-bookcase">${renderReadBookcase(filtered)}</div>`;
         wireBookDetails(listEl);
       } else {
-        listEl.innerHTML = quickBarHtml + `<div class="sg-shelf-grid">${filtered.map(renderBookCard).join('')}</div>`;
+        const isTbrTab = activeFilter === 'to-read' && !bookSearchQuery.trim();
+        const tbrBar = isTbrTab
+          ? `<div class="sg-tbr-bar">` +
+              `<span class="sg-muted" style="font-size:0.84em">${filtered.length} book(s) in To Be Read</span>` +
+              `<button type="button" class="sg-btn sg-btn-sm" data-tbr-act="open" title="Pick a random book from To Be Read">Pick Next Read</button>` +
+            `</div>`
+          : '';
+        const tbrPickerHtml = isTbrTab && tbrPickerState.open ? renderTbrPickerHtml(tbrPickerState) : '';
+        const tbrRemoteHtml = isTbrTab ? renderFetchedToReadPanelHtml(toReadBooks, allRows, { collapsible: true }) : '';
+        listEl.innerHTML = quickBarHtml + tbrBar + tbrPickerHtml + `<div class="sg-shelf-grid">${filtered.map(renderBookCard).join('')}</div>` + tbrRemoteHtml;
         wireBookDetails(listEl);
       }
 
@@ -5410,118 +6722,132 @@
       }
     }
 
+    function copyTextToClipboard(text) {
+      const s = String(text || '');
+      if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        return navigator.clipboard.writeText(s).catch(() => copyTextToClipboardFallback(s));
+      }
+      return copyTextToClipboardFallback(s);
+    }
+
+    function copyTextToClipboardFallback(s) {
+      if (typeof document === 'undefined' || !document.body || typeof document.createElement !== 'function') {
+        return Promise.reject(new Error('Clipboard unavailable'));
+      }
+      const ta = document.createElement('textarea');
+      ta.value = s;
+      ta.setAttribute('readonly', '');
+      if (ta.style) {
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+      }
+      document.body.appendChild(ta);
+      if (typeof ta.select === 'function') ta.select();
+      let ok = false;
+      try {
+        ok = typeof document.execCommand === 'function' ? Boolean(document.execCommand('copy')) : false;
+      } finally {
+        if (ta.parentElement && typeof ta.parentElement.removeChild === 'function') ta.parentElement.removeChild(ta);
+      }
+      return ok ? Promise.resolve() : Promise.reject(new Error('Clipboard unavailable'));
+    }
+
+    function renderQuotesBrowser(precomputedRows) {
+      const badgeEl = $('#sg-quotes-badge');
+      const listEl = $('#sg-quotes-list');
+      const bookSelectEl = $('#sg-quotes-book');
+      const typeSelectEl = $('#sg-quotes-type');
+      const exportBtnEl = $('#sg-quotes-export');
+      const rows = Array.isArray(precomputedRows)
+        ? precomputedRows
+        : (cachedBookRows || (cachedBookRows = buildBookRows()));
+      const res = renderQuotesBrowserHtml(clippingsCache || [], {
+        loading: quotesLoading,
+        loaded: clippingsCache !== null,
+        error: clippingsError,
+        query: quotesSearchQuery,
+        bookNorm: quotesBookFilter,
+        typeFilter: quotesTypeFilter,
+        limit: quotesVisibleLimit,
+        pageSize: QUOTES_PAGE_SIZE,
+        rows
+      });
+      if (badgeEl) badgeEl.textContent = res.badgeText;
+      if (bookSelectEl) {
+        const validNorms = new Set(res.grouped.books.map((b) => b.normTitle));
+        if (quotesBookFilter && !validNorms.has(quotesBookFilter)) {
+          quotesBookFilter = '';
+        }
+        const optsHtml =
+          '<option value="">All books</option>' +
+          res.grouped.books
+            .map((b) => `<option value="${esc(b.normTitle)}">${esc(b.title)} (${b.count})</option>`)
+            .join('');
+        bookSelectEl.innerHTML = optsHtml;
+        bookSelectEl.value = quotesBookFilter;
+      }
+      if (typeSelectEl && typeSelectEl.style) {
+        typeSelectEl.style.display = res.grouped.hasNotes ? '' : 'none';
+        if (!res.grouped.hasNotes) {
+          quotesTypeFilter = 'all';
+          typeSelectEl.value = 'all';
+        }
+      }
+      if (exportBtnEl) {
+        exportBtnEl.disabled = clippingsCache === null || res.grouped.filteredCount === 0;
+      }
+      if (listEl) {
+        listEl.innerHTML = res.html;
+        if (busyLock) {
+          for (const btn of listEl.querySelectorAll('button')) {
+            if (!btn.disabled) {
+              btn.dataset.sgWasEnabled = '1';
+              btn.disabled = true;
+            }
+          }
+        }
+      }
+      return res;
+    }
+
+    async function ensureQuotesLoaded(forceReload = false) {
+      if (!forceReload && clippingsCache !== null) {
+        renderQuotesBrowser();
+        return clippingsCache;
+      }
+      quotesLoading = true;
+      renderQuotesBrowser();
+      try {
+        const items = await loadMyClippings();
+        quotesLoading = false;
+        renderBooks({ reuseRows: true });
+        return items;
+      } catch (err) {
+        quotesLoading = false;
+        clippingsError = errMsg(err);
+        renderQuotesBrowser();
+        throw err;
+      }
+    }
+
     function renderSdBrowser() {
       const badge = $('#sg-sd-badge');
-      if (badge) {
-        badge.textContent = sdBrowserLoading
-          ? `loading ${sdBrowserPath}...`
-          : sdBrowserLoaded
-            ? sdBrowserPath
-            : 'expand to pick older/finished books';
-      }
       const box = $('#sg-sd-browser');
+      const res = renderSdBrowserHtml({
+        path: sdBrowserPath,
+        loading: sdBrowserLoading,
+        loaded: sdBrowserLoaded,
+        error: sdBrowserError,
+        entries: sdBrowserEntries,
+        filterQuery: sdFilterQuery,
+        hideLinked: sdHideLinked,
+        mapData,
+        outboxBooks,
+        stagedBooks
+      });
+      if (badge) badge.textContent = res.badgeText;
       if (!box) return;
-
-      const segs = sdBrowserPath === '/' ? [] : sdBrowserPath.slice(1).split('/').filter(Boolean);
-      const crumbs = [
-        `<button type="button" class="sg-btn" data-sd-act="open-dir" data-path="/">/</button>`
-      ];
-      let acc = '';
-      for (const seg of segs) {
-        acc += '/' + seg;
-        crumbs.push(
-          `<button type="button" class="sg-btn" data-sd-act="open-dir" data-path="${esc(acc)}">${esc(seg)}</button>`
-        );
-      }
-
-      const upTarget = parentSdPath(sdBrowserPath);
-      const barHtml =
-        `<div class="sg-sd-bar">` +
-          `<div class="sg-sd-crumbs">${crumbs.join('')}</div>` +
-          `<div class="sg-row">` +
-            `<button type="button" class="sg-btn" data-sd-act="open-dir" data-path="${esc(upTarget)}" ${sdBrowserPath === '/' || sdBrowserLoading ? 'disabled' : ''}>Up</button>` +
-            `<button type="button" class="sg-btn" data-sd-act="reload" ${sdBrowserLoading ? 'disabled' : ''}>Reload</button>` +
-          `</div>` +
-        `</div>`;
-
-      let bodyHtml = '';
-      if (sdBrowserLoading) {
-        bodyHtml = `<p class="sg-muted">Loading ${esc(sdBrowserPath)}...</p>`;
-      } else if (sdBrowserError) {
-        bodyHtml = `<p class="sg-err">Failed to read folder: ${esc(sdBrowserError)}</p>`;
-      } else if (!sdBrowserLoaded) {
-        bodyHtml = `<p class="sg-muted">Expand to load folders from your SD card.</p>`;
-      } else if (sdBrowserEntries.length === 0) {
-        bodyHtml = `<p class="sg-muted">No subfolders or supported books in this folder.</p>`;
-      } else {
-        const qNorm = sdFilterQuery.trim().toLowerCase();
-        const itemRows = [];
-        for (const entry of sdBrowserEntries) {
-          const fullPath = joinSdPath(sdBrowserPath, entry.name);
-          if (entry.isDirectory) {
-            if (qNorm && !String(entry.name || '').toLowerCase().includes(qNorm)) continue;
-            itemRows.push(
-              `<div class="sg-sd-row">` +
-                `<button type="button" class="sg-btn sg-sd-dir" data-sd-act="open-dir" data-path="${esc(fullPath)}">📁 ${esc(entry.name)}</button>` +
-                `<span class="sg-muted">Folder</span>` +
-              `</div>`
-            );
-            continue;
-          }
-          const meta = extractFilenameMeta(fullPath);
-          const mapped = Boolean(
-            findMappingForBook(mapData, {
-              sdPath: fullPath,
-              documentHash: '',
-              normFilename: meta.normFilename,
-              normTitle: meta.normTitle,
-              normAuthor: meta.normAuthor
-            })
-          );
-          if (sdHideLinked && mapped) continue;
-          if (
-            qNorm &&
-            !String(entry.name || '').toLowerCase().includes(qNorm) &&
-            !String(meta.title || '').toLowerCase().includes(qNorm) &&
-            !String(meta.author || '').toLowerCase().includes(qNorm)
-          ) {
-            continue;
-          }
-          const ignored =
-            !mapped &&
-            isBookIgnored(mapData, {
-              sdPath: fullPath,
-              normFilename: meta.normFilename,
-              documentHash: ''
-            });
-          const inList = outboxBooks.has(fullPath) || stagedBooks.has(fullPath);
-          let ctrlHtml = '';
-          if (mapped) {
-            ctrlHtml = `<span class="sg-pill sg-pill-done">Linked</span>`;
-          } else if (ignored) {
-            ctrlHtml = `<div class="sg-row"><span class="sg-pill sg-pill-muted">Ignored</span><button type="button" class="sg-btn sg-btn-sm" data-sd-act="unignore-book" data-path="${esc(fullPath)}">Restore</button></div>`;
-          } else if (inList) {
-            ctrlHtml = `<button type="button" class="sg-btn" data-sd-act="add-book" data-path="${esc(fullPath)}">Open Linker</button>`;
-          } else {
-            ctrlHtml = `<button type="button" class="sg-btn sg-btn-primary" data-sd-act="add-book" data-path="${esc(fullPath)}">Add &amp; Link</button>`;
-          }
-          itemRows.push(
-            `<div class="sg-sd-row">` +
-              `<div><strong>${esc(meta.title)}</strong>${meta.author ? ' <span class="sg-muted">by ' + esc(meta.author) + '</span>' : ''}</div>` +
-              ctrlHtml +
-            `</div>`
-          );
-        }
-        bodyHtml =
-          itemRows.length > 0
-            ? `<div class="sg-sd-list">${itemRows.join('')}</div>`
-            : `<p class="sg-muted">No items match current filter in this folder.</p>`;
-      }
-
-      const noteHtml =
-        `<div class="sg-muted">Pick any book on your SD card to link and Mark Read, or pre-link before your next reading session. Progress % for untouched books appears after you open &amp; exit the book once on your e-reader.</div>`;
-
-      box.innerHTML = noteHtml + barHtml + bodyHtml;
+      box.innerHTML = res.html;
 
       if (busyLock) {
         for (const btn of box.querySelectorAll('button')) {
@@ -5534,38 +6860,12 @@
     }
 
     function renderIgnoredBooks() {
-      const ignored = mapData && mapData.ignored && typeof mapData.ignored === 'object' ? mapData.ignored : {};
-      const entries = Object.entries(ignored)
-        .filter(([, entry]) => entry && typeof entry === 'object')
-        .sort((a, b) => String((a[1] && a[1].title) || a[0]).localeCompare(String((b[1] && b[1].title) || b[0])));
+      const res = renderIgnoredBooksHtml(mapData);
       const countEl = $('#sg-ignored-count');
-      if (countEl) countEl.textContent = `(${entries.length})`;
+      if (countEl) countEl.textContent = `(${res.count})`;
       const listEl = $('#sg-ignored-list');
       if (!listEl) return;
-      if (entries.length === 0) {
-        listEl.innerHTML =
-          '<div class="sg-muted">No ignored books. Click Ignore on any unlinked book to hide samples, manuals, or non-books without deleting files on your SD card.</div>';
-        return;
-      }
-      const rowsHtml = entries
-        .map(([key, entry]) => {
-          const sdPath = String(entry.sdPath || key);
-          const meta = extractFilenameMeta(sdPath);
-          const title = entry.title || meta.title || sdPath;
-          const author = entry.author || meta.author || '';
-          return (
-            `<div class="sg-res-row">` +
-              `<div><strong>${esc(title)}</strong>${author ? ' <span class="sg-muted">by ' + esc(author) + '</span>' : ''} <span class="sg-muted">· ${esc(sdPath)}</span></div>` +
-              `<button type="button" class="sg-btn sg-btn-sm" data-ign-act="restore" data-path="${esc(sdPath)}">Restore</button>` +
-            `</div>`
-          );
-        })
-        .join('');
-      const restoreAllHtml =
-        entries.length > 1
-          ? '<div class="sg-row" style="margin-top:8px"><button type="button" class="sg-btn sg-btn-sm" data-ign-act="restore-all">Restore All</button></div>'
-          : '';
-      listEl.innerHTML = `<div class="sg-results">${rowsHtml}</div>${restoreAllHtml}`;
+      listEl.innerHTML = res.html;
       if (busyLock) {
         for (const btn of listEl.querySelectorAll('button')) {
           if (!btn.disabled) {
@@ -5583,187 +6883,7 @@
       syncSettingsInputs();
     }
 
-    container.innerHTML =
-      '<style>' + PLUGIN_CSS + '</style>' +
-      '<div class="sg-wrap">' +
-        '<div class="sg-head">' +
-          '<div>' +
-            '<div class="sg-head-title"><h2>StoryGraph Sync</h2><button type="button" id="sg-session-pill" class="sg-pill sg-pill-btn sg-pill-unlinked" aria-controls="sg-settings-modal"></button></div>' +
-            '<div id="sg-header-stats" class="sg-muted">Loading...</div>' +
-          '</div>' +
-          '<div class="sg-row">' +
-            '<button type="button" class="sg-btn sg-btn-primary" id="sg-sync-all" title="Sequentially sync all linked books with unsynced progress or journal sessions" disabled>Sync All</button>' +
-            '<button type="button" class="sg-btn" id="sg-sync-dates" title="Push device start &amp; finish dates to StoryGraph for linked books" disabled>Sync Dates</button>' +
-            '<button type="button" class="sg-btn" id="sg-refresh">Refresh</button>' +
-            '<button type="button" class="sg-btn sg-icon-btn" id="sg-settings-btn" title="Settings, Tools &amp; SD Library" aria-label="Settings, Tools &amp; SD Library" aria-haspopup="dialog" aria-expanded="false" aria-controls="sg-settings-modal"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg><span id="sg-settings-dot" class="sg-settings-dot" aria-hidden="true"></span></button>' +
-          '</div>' +
-        '</div>' +
-        '<div id="sg-banner" class="sg-banner sg-muted">Ready.</div>' +
-        '<div id="sg-outbox-alert" class="sg-outbox-alert" role="alert">' +
-          '<span id="sg-outbox-alert-text" class="sg-err"></span>' +
-          '<button type="button" class="sg-btn sg-btn-sm sg-btn-primary" id="sg-quick-compact" title="Save all sessions to reading-history.json and shrink events.jsonl now">Compact Now</button>' +
-        '</div>' +
-        '<details class="sg-details sg-stats-panel" id="sg-stats-details">' +
-          '<summary><span class="sg-stats-title">Reading Stats</span><span id="sg-stats-badge" class="sg-muted" style="font-weight:400"></span></summary>' +
-          '<div id="sg-stats-body" class="sg-stats-body"></div>' +
-        '</details>' +
-        '<div id="sg-books-toolbar" class="sg-toolbar">' +
-          '<div id="sg-filter-tabs" class="sg-tabs" role="tablist" aria-label="Filter books">' +
-            '<button type="button" class="sg-tab sg-tab-active" data-filter="all" role="tab" aria-selected="true">All</button>' +
-            '<button type="button" class="sg-tab" data-filter="reading" role="tab" aria-selected="false">Reading</button>' +
-            '<button type="button" class="sg-tab" data-filter="to-read" role="tab" aria-selected="false">To Be Read</button>' +
-            '<button type="button" class="sg-tab" data-filter="needs-sync" role="tab" aria-selected="false">Needs Sync</button>' +
-            '<button type="button" class="sg-tab" data-filter="read" role="tab" aria-selected="false">Read</button>' +
-            '<button type="button" class="sg-tab" data-filter="dnf" role="tab" aria-selected="false" style="display:none">DNF</button>' +
-            '<button type="button" class="sg-tab" data-filter="unlinked" role="tab" aria-selected="false">Unlinked</button>' +
-          '</div>' +
-          '<div class="sg-toolbar-controls">' +
-            '<input type="search" id="sg-book-search" class="sg-input sg-search-input" placeholder="Search title or author..." aria-label="Filter books by title or author" />' +
-            '<select id="sg-book-sort" class="sg-select" aria-label="Sort books">' +
-              '<option value="smart">Sort: Smart</option>' +
-              '<option value="recent">Sort: Recent</option>' +
-              '<option value="progress">Sort: Progress</option>' +
-              '<option value="title">Sort: Title</option>' +
-              '<option value="author">Sort: Author</option>' +
-              '<option value="pages-desc">Sort: Pages (Thickest)</option>' +
-              '<option value="pages-asc">Sort: Pages (Thinnest)</option>' +
-            '</select>' +
-            '<div id="sg-view-toggle" class="sg-view-toggle" role="group" aria-label="Book layout view">' +
-              '<button type="button" class="sg-view-btn sg-view-active" data-view="shelf" aria-pressed="true" title="Bookshelf view with larger covers and hover actions">Shelf</button>' +
-              '<button type="button" class="sg-view-btn" data-view="list" aria-pressed="false" title="Compact list view">List</button>' +
-            '</div>' +
-          '</div>' +
-        '</div>' +
-        '<div id="sg-books-list" class="sg-view-shelf"></div>' +
-      '</div>' +
-      '<div id="sg-settings-modal" class="sg-modal" role="dialog" aria-modal="true" aria-labelledby="sg-settings-title" aria-hidden="true">' +
-        '<div class="sg-modal-card">' +
-          '<div class="sg-modal-head">' +
-            '<h3 id="sg-settings-title" class="sg-modal-title">Settings &amp; Tools</h3>' +
-            '<button type="button" id="sg-settings-close" class="sg-modal-close" title="Close settings (Esc)" aria-label="Close settings">×</button>' +
-          '</div>' +
-          '<div id="sg-settings-tabs" class="sg-modal-tabs" role="tablist" aria-label="Settings sections">' +
-            '<button type="button" class="sg-modal-tab sg-modal-tab-active" data-settings-tab="account" role="tab" aria-selected="true">Account</button>' +
-            '<button type="button" class="sg-modal-tab" data-settings-tab="tools" role="tab" aria-selected="false">Tools</button>' +
-            '<button type="button" class="sg-modal-tab" data-settings-tab="sd" role="tab" aria-selected="false">SD Library</button>' +
-          '</div>' +
-          '<div class="sg-modal-body">' +
-            '<details class="sg-details sg-modal-pane sg-pane-active" id="sg-account-details">' +
-              '<summary>Account Settings <span id="sg-cookie-badge" class="sg-muted" style="font-weight:400;margin-left:8px"></span></summary>' +
-              '<details class="sg-subdetails" id="sg-cookie-help">' +
-                '<summary>How to get cookies? (Desktop &amp; Phone)</summary>' +
-                '<div class="sg-help-body">' +
-                  '<div><a class="sg-journal-link" href="https://app.thestorygraph.com/" target="_blank" rel="noopener noreferrer">Open StoryGraph<span class="sg-ext" aria-hidden="true">↗</span></a> and make sure you are signed in.</div>' +
-                  '<div><strong>Desktop:</strong> Press <strong>F12</strong> → <strong>Network</strong> → reload (<strong>F5</strong>) → click <code>app.thestorygraph.com</code> → copy the <code>cookie</code> header (or Copy as cURL) and paste below.</div>' +
-                  '<div><strong>Phone (no PC):</strong> Open StoryGraph in <strong>Firefox</strong> (Android) or <strong>Safari</strong> (iOS) with the <strong>Cookie-Editor</strong> extension → tap <strong>Export → JSON</strong> (or <strong>Header String</strong>) → paste below. <em>(Open this page in the same browser, or Export Settings on desktop and Import Settings on phone.)</em></div>' +
-                '</div>' +
-              '</details>' +
-              '<div class="sg-field">' +
-                '<div class="sg-field-head">' +
-                  '<label for="sg-cookie-input">StoryGraph Cookies (saved in browser only — never on SD)</label>' +
-                  '<span id="sg-header-meter" class="sg-muted"></span>' +
-                '</div>' +
-                '<div class="sg-row">' +
-                  '<input type="password" id="sg-cookie-input" class="sg-input" placeholder="Paste cookie header, Cookie-Editor JSON, or cURL..." />' +
-                  '<button type="button" class="sg-btn sg-btn-sm" id="sg-cookie-toggle" title="Show or hide cookie header">Show</button>' +
-                '</div>' +
-                '<div id="sg-cookie-hint" class="sg-muted"></div>' +
-              '</div>' +
-              '<div class="sg-row">' +
-                '<button type="button" class="sg-btn sg-btn-primary" id="sg-verify">Verify Session</button>' +
-                '<button type="button" class="sg-btn sg-btn-ghost sg-btn-danger" id="sg-clear-cfg">Clear Cookies</button>' +
-              '</div>' +
-              '<div class="sg-subblock">' +
-                '<label class="sg-muted sg-check" title="Save session duration (e.g. 20m read on CrossPoint) inside StoryGraph reading journal notes"><input type="checkbox" id="sg-journal-notes" /> Include reading duration in StoryGraph journal notes</label>' +
-                '<div class="sg-field" style="margin:8px 0 4px 0">' +
-                  '<label for="sg-device-label">Journal device label (saved to SD; default: CrossPoint)</label>' +
-                  '<input type="text" id="sg-device-label" class="sg-input" placeholder="CrossPoint" />' +
-                '</div>' +
-                '<div id="sg-note-preview" class="sg-muted"></div>' +
-              '</div>' +
-              '<details class="sg-subdetails" id="sg-advanced-details" style="margin-top:10px">' +
-                '<summary>Advanced &amp; Backup</summary>' +
-                '<div class="sg-field">' +
-                  '<label for="sg-ua-input">User-Agent (auto-filled; edit only if cookies came from another browser)</label>' +
-                  '<input type="text" id="sg-ua-input" class="sg-input" />' +
-                '</div>' +
-                '<div class="sg-row">' +
-                  '<button type="button" class="sg-btn sg-btn-sm" id="sg-export-cfg" title="Download settings JSON (contains session cookies)">Export Settings</button>' +
-                  '<button type="button" class="sg-btn sg-btn-sm" id="sg-import-cfg" title="Import a previously exported settings JSON file">Import Settings</button>' +
-                  '<input type="file" id="sg-settings-file" accept=".json,application/json" style="display:none" />' +
-                '</div>' +
-                '<div class="sg-muted" style="margin-top:8px">Tip: Use <code>http://crosspoint.local/files</code> so browser localStorage survives router IP changes (and avoid VPN mismatches if Cloudflare challenges requests).</div>' +
-              '</details>' +
-            '</details>' +
-            '<details class="sg-details sg-modal-pane" id="sg-tools-details">' +
-              '<summary>Tools &amp; Preferences <span id="sg-tools-badge" class="sg-muted" style="font-weight:400;margin-left:8px"></span></summary>' +
-              '<div class="sg-row" style="margin-top:10px">' +
-                '<button type="button" class="sg-btn" id="sg-pull-all" title="Pull latest StoryGraph shelf status, progress, book covers, and dates for all linked books">Pull Status &amp; Covers</button>' +
-                '<button type="button" class="sg-btn" id="sg-fill-missing" title="Fast-fetch covers and page counts only for linked books missing them">Fill Missing (0)</button>' +
-                '<button type="button" class="sg-btn" id="sg-fetch-toread" title="Load your StoryGraph To-Read shelf for quick pre-linking">Fetch To-Read</button>' +
-                '<button type="button" class="sg-btn" id="sg-load-clippings" title="Load highlights from /My Clippings.txt on SD card">Load Clippings</button>' +
-                '<button type="button" class="sg-btn" id="sg-clean-journals" title="Scan linked StoryGraph Reading Journals and remove bogus 0% or duplicate 100% entries">Clean Journals</button>' +
-                '<button type="button" class="sg-btn" id="sg-compact" title="Shrink events.jsonl down to 1 latest snapshot per book (keeps outbox under 4 KB)">Compact Outbox</button>' +
-                '<button type="button" class="sg-btn" id="sg-import-history" title="Import per-day sessions from a file or multi-line paste (CrossPoint Sync export, reading-history.json, or events.jsonl)">Import Session History</button>' +
-              '</div>' +
-              '<div class="sg-row" style="gap:14px;margin-top:10px">' +
-                '<label class="sg-muted sg-check" title="Automatically shrink events.jsonl to 1 B once sessions are safely saved to reading-history.json"><input type="checkbox" id="sg-auto-compact" /> Auto-compact outbox (drain on load &amp; sync)</label>' +
-                '<label class="sg-muted sg-check" title="During Sync All, overwrite StoryGraph when device progress is 0% or lower without asking"><input type="checkbox" id="sg-overwrite-lower" /> Overwrite lower/0% without asking</label>' +
-              '</div>' +
-              '<div id="sg-history-import-box" class="sg-import-box">' +
-                '<div class="sg-muted">Choose a <code>.json</code> / <code>.jsonl</code> export file or paste multi-line JSON / JSONL below (supports CrossPoint Sync exports, <code>reading-history.json</code>, or <code>events.jsonl</code>):</div>' +
-                '<div class="sg-row">' +
-                  '<input type="file" id="sg-history-file" accept=".json,.jsonl,.ndjson,.txt,application/json,text/plain" />' +
-                  '<span id="sg-history-file-status" class="sg-muted"></span>' +
-                '</div>' +
-                '<textarea id="sg-history-textarea" class="sg-textarea" rows="5" placeholder="Paste JSON array/object or multi-line JSONL here..."></textarea>' +
-                '<div class="sg-row">' +
-                  '<button type="button" class="sg-btn sg-btn-primary sg-btn-sm" id="sg-history-import-run">Import</button>' +
-                  '<button type="button" class="sg-btn sg-btn-sm" id="sg-history-import-cancel">Close</button>' +
-                '</div>' +
-              '</div>' +
-              '<div class="sg-subblock">' +
-                '<div id="sg-storage-health" class="sg-muted" style="margin-bottom:8px"></div>' +
-                '<div class="sg-row">' +
-                  '<button type="button" class="sg-btn sg-btn-sm" id="sg-backup-sd" title="Download cookie-free backup of storygraph-map.json and reading-history.json">Backup SD (.json)</button>' +
-                  '<button type="button" class="sg-btn sg-btn-sm" id="sg-restore-sd" title="Restore mappings and history from a backup JSON file">Restore SD (.json)</button>' +
-                  '<button type="button" class="sg-btn sg-btn-sm" id="sg-export-csv" title="Export your full reading log as a CSV spreadsheet">Export Log (.csv)</button>' +
-                  '<button type="button" class="sg-btn sg-btn-sm" id="sg-archive-years" title="Move synced prior-year sessions into per-year reading-history-YYYY.json files" disabled>Archive Old Years (0)</button>' +
-                  '<button type="button" class="sg-btn sg-btn-sm sg-btn-ghost" id="sg-prune-skipped" title="Remove skipped accidental sessions from reading-history.json" disabled>Prune Skipped (0)</button>' +
-                  '<input type="file" id="sg-backup-file" accept=".json,application/json" style="display:none" />' +
-                '</div>' +
-              '</div>' +
-              '<details class="sg-subdetails" id="sg-ignored-details" style="margin-top:10px">' +
-                '<summary>Ignored Books <span id="sg-ignored-count" class="sg-muted" style="font-weight:400;margin-left:6px">(0)</span></summary>' +
-                '<div id="sg-ignored-list" style="margin-top:8px"></div>' +
-              '</details>' +
-            '</details>' +
-            '<details class="sg-details sg-modal-pane" id="sg-sd-details">' +
-              '<summary>Browse SD Library <span id="sg-sd-badge" class="sg-muted" style="font-weight:400;margin-left:8px"></span></summary>' +
-              '<div class="sg-row" style="margin-top:8px"><input type="search" id="sg-sd-filter" class="sg-input sg-search-input" placeholder="Filter this folder..." aria-label="Filter SD folder entries" /><label class="sg-muted sg-check"><input type="checkbox" id="sg-sd-hide-linked" /> Hide linked</label></div>' +
-              '<div id="sg-sd-browser" style="margin-top:8px"></div>' +
-            '</details>' +
-          '</div>' +
-        '</div>' +
-      '</div>' +
-      '<div id="sg-sync-progress" class="sg-sync-prog" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-hidden="true">' +
-        '<div class="sg-sync-card">' +
-          '<div class="sg-sync-head">' +
-            '<div class="sg-sync-status">' +
-              '<span class="sg-sync-icon" aria-hidden="true"></span>' +
-              '<span id="sg-sync-op" class="sg-sync-op">Syncing</span>' +
-            '</div>' +
-            '<div class="sg-sync-right">' +
-              '<span id="sg-sync-pct" class="sg-sync-pct">0%</span>' +
-              '<button type="button" id="sg-sync-dismiss" class="sg-sync-dismiss" title="Dismiss progress bar" aria-label="Dismiss progress bar">×</button>' +
-            '</div>' +
-          '</div>' +
-          '<div class="sg-sync-bar"><div id="sg-sync-fill" class="sg-sync-fill"></div></div>' +
-          '<div id="sg-sync-text" class="sg-sync-text"></div>' +
-          '<div id="sg-sync-rate-row" class="sg-sync-rate-row"><a id="sg-sync-rate-link" class="sg-journal-link" href="#" target="_blank" rel="noopener noreferrer" title="Rate or review this book on The StoryGraph">Rate / Review<span class="sg-ext" aria-hidden="true">↗</span></a></div>' +
-          '<div class="sg-sync-foot"><button type="button" id="sg-sync-cancel" class="sg-btn sg-btn-sm sg-btn-danger" title="Stop batch cleanly after the current book finishes">Cancel</button></div>' +
-        '</div>' +
-      '</div>';
+    container.innerHTML = renderPluginShellHtml();
 
     const sessionPillBtn = $('#sg-session-pill');
     if (sessionPillBtn) {
@@ -5789,6 +6909,48 @@
     if (settingsModalEl) {
       settingsModalEl.addEventListener('click', (e) => {
         if (e && e.target === settingsModalEl) closeSettingsModal({ restoreFocus: true });
+      });
+    }
+    const wrapModalEl = $('#sg-wrapup-modal');
+    if (wrapModalEl) {
+      wrapModalEl.addEventListener('click', (e) => {
+        if (e && e.target === wrapModalEl) closeWrapUpPreviewModal();
+      });
+    }
+    const wrapCloseBtn = $('#sg-wrapup-close');
+    if (wrapCloseBtn) wrapCloseBtn.addEventListener('click', closeWrapUpPreviewModal);
+    const wrapXBtn = $('#sg-wrapup-x');
+    if (wrapXBtn) wrapXBtn.addEventListener('click', closeWrapUpPreviewModal);
+    const wrapSaveBtn = $('#sg-wrapup-save');
+    if (wrapSaveBtn) wrapSaveBtn.addEventListener('click', saveWrapUpPreviewPng);
+    const wrapStyleTabsEl = $('#sg-wrapup-style-tabs');
+    if (wrapStyleTabsEl) {
+      wrapStyleTabsEl.addEventListener('click', async (e) => {
+        const btn = e && e.target ? e.target.closest('button[data-wrapup-style]') : null;
+        if (!btn) return;
+        const nextStyle = btn.getAttribute('data-wrapup-style');
+        if (!nextStyle || !VALID_WRAPUP_STYLES.includes(nextStyle) || nextStyle === wrapUpPreviewState.style) return;
+        wrapUpStyle = nextStyle;
+        lsSet(LS_WRAPUP_STYLE_KEY, nextStyle);
+        try {
+          await exportWrapUpCard(wrapUpPreviewState.scope, wrapUpPreviewState.maxBooks, nextStyle);
+        } catch (err) {
+          setBanner(errMsg(err), 'err');
+        }
+      });
+    }
+    const wrapTabsEl = $('#sg-wrapup-mode-tabs');
+    if (wrapTabsEl) {
+      wrapTabsEl.addEventListener('click', async (e) => {
+        const btn = e && e.target ? e.target.closest('button[data-wrapup-max]') : null;
+        if (!btn) return;
+        const nextMax = btn.getAttribute('data-wrapup-max');
+        if (!nextMax || nextMax === String(wrapUpPreviewState.maxBooks)) return;
+        try {
+          await exportWrapUpCard(wrapUpPreviewState.scope, nextMax, wrapUpPreviewState.style);
+        } catch (err) {
+          setBanner(errMsg(err), 'err');
+        }
       });
     }
     const settingsTabsEl = $('#sg-settings-tabs');
@@ -5833,11 +6995,26 @@
       lsSet(LS_AUTO_COMPACT_KEY, autoCompact ? '1' : '0');
       persistPrefsToSd();
     });
-    $('#sg-overwrite-lower').addEventListener('change', (e) => {
-      overwriteLowerInBatch = Boolean(e.target.checked);
-      lsSet(LS_OVERWRITE_LOWER_KEY, overwriteLowerInBatch ? '1' : '0');
-      persistPrefsToSd();
-    });
+    const shelfThemeSel = $('#sg-shelf-theme');
+    if (shelfThemeSel) {
+      shelfThemeSel.addEventListener('change', (e) => {
+        const next = (e && e.target && e.target.value) || 'oak';
+        shelfTheme = VALID_SHELF_THEMES.includes(next) ? next : 'oak';
+        lsSet(LS_SHELF_THEME_KEY, shelfTheme);
+        applyThemeAttrs();
+        persistPrefsToSd();
+      });
+    }
+    const barThemeSel = $('#sg-bar-theme');
+    if (barThemeSel) {
+      barThemeSel.addEventListener('change', (e) => {
+        const next = (e && e.target && e.target.value) || 'emerald';
+        barTheme = VALID_BAR_THEMES.includes(next) ? next : 'emerald';
+        lsSet(LS_BAR_THEME_KEY, barTheme);
+        applyThemeAttrs();
+        persistPrefsToSd();
+      });
+    }
     $('#sg-journal-notes').addEventListener('change', (e) => {
       includeJournalNotes = Boolean(e.target.checked);
       lsSet(LS_JOURNAL_NOTES_KEY, includeJournalNotes ? '1' : '0');
@@ -5902,6 +7079,17 @@
         const syncGoalsBtn = e && e.target ? e.target.closest('button[data-stats-sync-goals]') : null;
         if (syncGoalsBtn) {
           await syncStoryGraphGoals();
+          return;
+        }
+        const shareBtn = e && e.target ? e.target.closest('button[data-stats-share-card]') : null;
+        if (shareBtn) {
+          const scopeEl = $('#sg-wrapup-scope');
+          const scope = (scopeEl && scopeEl.value) || 'year';
+          try {
+            await exportWrapUpCard(scope);
+          } catch (err) {
+            setBanner(errMsg(err), 'err');
+          }
           return;
         }
         const goalBtn = e && e.target ? e.target.closest('button[data-stats-goal]') : null;
@@ -6021,6 +7209,103 @@
             clippingsError ? 'muted' : 'ok'
           );
         });
+      });
+    }
+    const quotesDetailsEl = $('#sg-quotes-details');
+    if (quotesDetailsEl) {
+      quotesDetailsEl.addEventListener('toggle', () => {
+        if (quotesDetailsEl.open && clippingsCache === null && !quotesLoading) {
+          ensureQuotesLoaded(false).catch(() => {});
+        }
+      });
+    }
+    const quotesSearchEl = $('#sg-quotes-search');
+    if (quotesSearchEl) {
+      quotesSearchEl.addEventListener('input', (e) => {
+        quotesSearchQuery = e && e.target ? String(e.target.value || '') : '';
+        quotesVisibleLimit = QUOTES_PAGE_SIZE;
+        renderQuotesBrowser();
+      });
+    }
+    const quotesBookEl = $('#sg-quotes-book');
+    if (quotesBookEl) {
+      quotesBookEl.addEventListener('change', (e) => {
+        quotesBookFilter = e && e.target ? String(e.target.value || '') : '';
+        quotesVisibleLimit = QUOTES_PAGE_SIZE;
+        renderQuotesBrowser();
+      });
+    }
+    const quotesTypeEl = $('#sg-quotes-type');
+    if (quotesTypeEl) {
+      quotesTypeEl.addEventListener('change', (e) => {
+        quotesTypeFilter = e && e.target ? String(e.target.value || 'all') : 'all';
+        quotesVisibleLimit = QUOTES_PAGE_SIZE;
+        renderQuotesBrowser();
+      });
+    }
+    const quotesReloadEl = $('#sg-quotes-reload');
+    if (quotesReloadEl) {
+      quotesReloadEl.addEventListener('click', async () => {
+        await runExclusive('Loading /My Clippings.txt...', async () => {
+          const items = await ensureQuotesLoaded(true);
+          setBanner(
+            clippingsError || `Loaded ${items.length} highlight(s) from /My Clippings.txt.`,
+            clippingsError ? 'muted' : 'ok'
+          );
+        });
+      });
+    }
+    const quotesExportEl = $('#sg-quotes-export');
+    if (quotesExportEl) {
+      quotesExportEl.addEventListener('click', () => {
+        const grouped = filterAndGroupClippings(clippingsCache || [], {
+          query: quotesSearchQuery,
+          bookNorm: quotesBookFilter,
+          typeFilter: quotesTypeFilter,
+          rows: cachedBookRows || (cachedBookRows = buildBookRows())
+        });
+        if (grouped.filteredCount === 0) return;
+        const md = buildClippingsMarkdown(grouped.groups);
+        downloadTextFile('storygraph-highlights.md', md, 'text/markdown');
+        setBanner(`Exported ${grouped.filteredCount} highlight(s) to storygraph-highlights.md.`, 'ok');
+      });
+    }
+    const quotesListEl = $('#sg-quotes-list');
+    if (quotesListEl) {
+      quotesListEl.addEventListener('click', async (e) => {
+        const moreBtn = e && e.target ? e.target.closest('button[data-quotes-more]') : null;
+        if (moreBtn) {
+          const mode = moreBtn.getAttribute('data-quotes-more');
+          quotesVisibleLimit = mode === 'all' ? 100000 : quotesVisibleLimit + QUOTES_PAGE_SIZE;
+          renderQuotesBrowser();
+          return;
+        }
+        const actBtn = e && e.target ? e.target.closest('button[data-quotes-act]') : null;
+        if (!actBtn) return;
+        const qAct = actBtn.getAttribute('data-quotes-act');
+        const cid = actBtn.getAttribute('data-cid') || '';
+        if (qAct === 'copy') {
+          const clip = (clippingsCache || []).find((c) => c && c.clipId === cid);
+          if (!clip) return;
+          try {
+            await copyTextToClipboard(clip.text);
+            setBanner('Copied highlight to clipboard.', 'ok');
+          } catch (_) {
+            setBanner('Could not copy highlight to clipboard in this browser.', 'err');
+          }
+          return;
+        }
+        if (qAct === 'post') {
+          const key = actBtn.getAttribute('data-key') || '';
+          const rows = cachedBookRows || (cachedBookRows = buildBookRows());
+          const row = rows.find((r) => r.key === key);
+          if (!row) return;
+          try {
+            await postStandaloneQuoteAction(row, cid);
+          } catch (err) {
+            setBanner(errMsg(err), 'err');
+          }
+        }
       });
     }
     $('#sg-clean-journals').addEventListener('click', cleanAllJournals);
@@ -6238,6 +7523,8 @@
           );
         } else if (act === 'sync-journal') {
           await syncBookJournalAction(row);
+        } else if (act === 'repost-journal') {
+          await repostBookJournalAction(row);
         } else if (act === 'clean-journal') {
           await cleanBookJournalAction(row);
         } else if (act === 'recon-mark' || act === 'recon-retry') {
@@ -6255,6 +7542,11 @@
         } else if (act === 'start-reread') {
           await setBookShelfStatus(row, 'rereading');
         } else if (act === 'resume-reading') {
+          if (tbrPickerState.open && tbrPickerState.pick && String(tbrPickerState.pick.key || '') === String(row.key)) {
+            clearTbrRollTimer();
+            tbrPickerState.open = false;
+            tbrPickerState.rolling = false;
+          }
           await setBookShelfStatus(row, 'currently-reading');
         } else if (act === 'toggle-quotes') {
           if (activeQuotesKey === key) {
@@ -6426,6 +7718,33 @@
     });
 
     booksListEl.addEventListener('click', async (e) => {
+      const tbrActBtn = e && e.target ? e.target.closest('button[data-tbr-act]') : null;
+      if (tbrActBtn) {
+        if (typeof e.preventDefault === 'function') e.preventDefault();
+        if (typeof e.stopPropagation === 'function') e.stopPropagation();
+        const tAct = tbrActBtn.getAttribute('data-tbr-act');
+        if (tAct === 'open') {
+          if (activeFilter === 'all') sectionOpenState['to-read'] = true;
+          spinTbrPicker({ bucket: tbrPickerState.bucket || 'any', excludeKey: '' });
+        } else if (tAct === 'spin') {
+          const prevKey = tbrPickerState.pick ? String(tbrPickerState.pick.key || tbrPickerState.pick.sdPath || tbrPickerState.pick.bookId || '') : '';
+          spinTbrPicker({ bucket: tbrPickerState.bucket || 'any', excludeKey: prevKey });
+        } else if (tAct === 'close') {
+          clearTbrRollTimer();
+          tbrPickerState.open = false;
+          tbrPickerState.rolling = false;
+          renderBooks({ reuseRows: true });
+        }
+        return;
+      }
+      const tbrBucketBtn = e && e.target ? e.target.closest('button[data-tbr-bucket]') : null;
+      if (tbrBucketBtn) {
+        if (typeof e.preventDefault === 'function') e.preventDefault();
+        if (typeof e.stopPropagation === 'function') e.stopPropagation();
+        const bkt = tbrBucketBtn.getAttribute('data-tbr-bucket') || 'any';
+        spinTbrPicker({ bucket: bkt, excludeKey: '', animate: false });
+        return;
+      }
       const quickAllBtn = e && e.target ? e.target.closest('button[data-quick-all]') : null;
       if (quickAllBtn) {
         await quickLinkAllMatched();
@@ -6513,7 +7832,7 @@
           img.style.display = 'none';
           const fb = img.parentElement && img.parentElement.querySelector ? img.parentElement.querySelector('.sg-case-cover-fb') : null;
           if (fb && fb.classList) fb.classList.remove('sg-cover-ph-hidden');
-        } else if (img.classList.contains('sg-res-cover')) {
+        } else if (img.classList.contains('sg-res-cover') || img.classList.contains('sg-tbr-thumb')) {
           img.style.display = 'none';
         }
       },
@@ -6560,6 +7879,11 @@
           const prog = $('#sg-sync-progress');
           if (prog && prog.classList && prog.classList.contains('show') && !prog.classList.contains('active')) {
             hideSyncProgress();
+            return;
+          }
+          const wrapModal = $('#sg-wrapup-modal');
+          if (wrapModal && wrapModal.classList && wrapModal.classList.contains('show')) {
+            closeWrapUpPreviewModal();
             return;
           }
           if (settingsModalOpen) {

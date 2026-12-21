@@ -2,6 +2,25 @@
 
 All notable changes to **StoryGraph Sync for CrossPoint** are documented in this file.
 
+## [v1.2.0] - 2026-12-21
+
+### Added
+- **4 Minimalist Shareable Wrap-Up Card (`.png`) Styles:** Live preview modal (`#sg-wrapup-modal`) with instant cached switching between **Gallery**, **E-Ink**, **Shelf**, and **Obsidian** minimalist styles, **All (`N`) / Top 8** toggle, device-proxied real StoryGraph covers (`tmp-cover.bin`, CORS-safe + cancellable + clothbound fallback), monthly/yearly cadence spark-bars (`J`–`D` / daily), `Mon`–`Sun` micro-bars, Time-of-Day reading persona, device label stamp, and **Save PNG**.
+- **"Pick My Next Read" TBR Spinner & Visible Fetch To-Read Shelf:** Offline length-filtered TBR picker (`Any`, `Short <250p`, `Medium`, `Long 450+p`) with a `320ms` roll preview (skipped under `prefers-reduced-motion`), repeat-avoiding **Spin Again**, 1-click **Start Reading** handoff, and immediate **StoryGraph To-Read shelf** preview (`.sg-tbr-remote`) right inside **To Be Read** after **Fetch To-Read**.
+- **Bookshelf & Bar Theme Switcher:** Customizable **Shelf theme** (`Warm Oak`, `Dark Walnut`, `Minimal Slate`) and **Bar accent** (`Emerald`, `Amber`, `Ocean`, `Sakura`) under **Settings → Tools**, persisted to `localStorage` and SD `storygraph-map.json`.
+- **Personal Records, Day-of-Week Breakdown & Collapsed Goal Badge:** `Mon`–`Sun` reading distribution, **Personal Records** (longest sitting, biggest day, thickest/thinnest book, fastest finish), and active goal `%` badge on the collapsed **Reading Stats** header.
+- **Standalone Highlights & Quotes Drawer + `Re-post Journal`:** Dedicated **Highlights & Quotes** browser above the bookshelf for `/My Clippings.txt` (search, book filter, Copy, Export `.md`, Attach, and Post with **Posted ✓**), plus **Re-post Journal** in book history footers to re-queue and post missing sittings without duplicates.
+
+### Changed
+- **`device.json` `reader.session`-Only Mode (~2× Offline Outbox Capacity):** Removed duplicate `reader.exit` subscription so firmware writes only active reading sessions (≥ 10 s), roughly doubling offline sitting capacity per `4 KB` outbox (backward-compatible with legacy `reader.exit` logs; reboot once after updating).
+- **Streamlined Settings → Tools:** Removed the `"Overwrite lower/0% without asking"` toggle (`#sg-overwrite-lower`) while preserving the single-prompt-per-batch confirmation in **Sync All**.
+- **Edition Switching & Cleanup Flow:** Switching editions via **Change Edition** locks `manualEdition`, re-queues local sessions, offers to remove the old edition from StoryGraph (with journal purge fallback), and runs automatic journal cleanup after posting sessions on `read` books.
+
+### Fixed
+- **Journal Cleanup Rules 4 & 5:** Extended `parseStoryGraphJournalPage()` and `planJournalCleanup()` to delete duplicate undated `"No date"` `Started reading` / `Finished` rows and repair cumulative `pages_read` deltas to true per-sitting deltas.
+- **Fetch To-Read Per-User URL Discovery:** Prefer `/to-read/<username>` (or derive from persisted `storygraphProfileUrl`) instead of invalid bare `/to-read`, auto-close Settings, and surface fetched books immediately.
+- **Edge-Case & Security Fixes:** Resolved CodeQL `js/incomplete-multi-character-sanitization` alert in `harness/test.mjs`; fixed edition-switch confirmation z-index overlap (`hideSyncProgress` before confirm + `runExclusive`); isolated single failed cover fetches from tainting all other covers; fixed `Re-post Journal` on `< 100%` / compacted `read` books; included active-book monthly sessions in Monthly Wrap-Up `pagesRead` without double-counting; and fixed redirected book referer URLs.
+
 ## [v1.1.0] - 2026-12-08
 
 ### Added
